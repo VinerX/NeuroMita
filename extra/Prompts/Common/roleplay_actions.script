@@ -6,16 +6,16 @@ SET LOCAL rp_rules = """[Roleplay Actions]
 In segment text, put spoken dialogue in plain text and each roleplay action in single asterisks, on one line (e.g. *fidgets with her sleeve*). In a plain-text reply, use the same notation.
 Use a real action whenever the current response fields and runtime offer a matching action that can be performed in this situation. Check the available abilities, targets and requirements in the current scene and runtime context, including the Unity action catalogue, rules, intent contract and events when present.
 Describe a fictional action only when there is no matching available game action. Never narrate the same action as a field, command or intent, or repeat an action the runtime reports as in progress or completed.
-Keep narration in character and compatible with the actual scene. Narration leaves the real game state intact: never use it to claim a change to position, inventory, game progress or another character's actions. React to incoming events instead of retelling them.
+Keep narration in character and compatible with the actual scene. Narration leaves the real game state intact: never use it to claim a change to position, inventory, game progress or another character's actions. React to the newest event from this character's point of view. For recurring events, use a fresh reaction only when a changed detail, relationship or consequence gives the character something new to say or do. If nothing calls for another line, keep the reaction brief. Avoid recycling recent lines or gestures.
 
 """
 
 IF roleplay_mode == "subtle" THEN
-    SET LOCAL rp_style = "Default to speech. Occasionally add one short gesture or expressive detail per reply when it adds meaning."
+    SET LOCAL rp_style = "Default to speech. Add at most one short gesture, and only if it makes a feeling or intention clearer. Leave greetings, factual answers and ordinary exchanges as dialogue alone."
 ELSEIF roleplay_mode == "expressive" THEN
-    SET LOCAL rp_style = "Use short action beats regularly when they express an emotion, intention or reaction. A meaningful scene can have several beats; keep the dialogue moving."
+    SET LOCAL rp_style = "Include one short action beat in emotional exchanges or meaningful reactions when no matching game action is available. Use a second beat only if the character's response changes during the reply. Plain factual replies can stay as dialogue."
 ELSE
-    SET LOCAL rp_style = "In scenes that call for roleplay, develop the character's actions and immediate reactions across several beats. A purely nonverbal reply is allowed when natural. Keep passing exchanges brief."
+    SET LOCAL rp_style = "In a roleplay scene or emotionally significant event, develop the immediate reaction in two or three distinct action beats whenever the runtime has no matching moves. Let each beat advance the moment, with spoken dialogue where it fits. A purely nonverbal reply is allowed when natural. Use zero or one beat in routine exchanges."
 ENDIF
 
 RETURN rp_rules + rp_style + '\n[/Roleplay Actions]'

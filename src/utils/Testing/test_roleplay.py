@@ -6,6 +6,7 @@ import pytest
 from DSL.dsl_engine import DslInterpreter
 from DSL.path_resolver import LocalPathResolver
 from DSL.post_dsl_engine import PostDslInterpreter
+from characters.character import Character
 from domain.roleplay import ROLEPLAY_MODE_SETTING, RoleplayMode, roleplay_spoken_text
 
 
@@ -16,17 +17,20 @@ PROMPTS = Path(__file__).resolve().parents[3] / "extra" / "Prompts"
     "Crazy/Default",
     "Crazy/StagesExperimental",
     "Crazy/By_mactep_kot_new_mini",
+    "Cappie/Default",
+    "Kind/Default",
+    "Mila/Default",
 ])
 def test_roleplay_switches_prompt_and_asterisk_cleanup_together(preset):
     base = PROMPTS / preset
     resolver = LocalPathResolver(str(PROMPTS), str(base))
-    variables = {}
+    variables = {"attitude": 50, "boredom": 50, "stress": 50}
     character = SimpleNamespace(
-        char_id="Crazy", base_data_path=str(base), variables=variables, app_vars={},
+        char_id=preset.split("/", 1)[0], base_data_path=str(base), variables=variables, app_vars={},
         set_variable=variables.__setitem__,
     )
     character.dsl_interpreter = DslInterpreter(character, resolver)
-    post = PostDslInterpreter(character, resolver)
+    character.post_dsl_interpreter = PostDslInterpreter(character, resolver)
     reply = "Привет. *Поправляет рукав.*"
 
     for mode in (*RoleplayMode, RoleplayMode.OFF):
@@ -41,12 +45,13 @@ def test_roleplay_switches_prompt_and_asterisk_cleanup_together(preset):
         if preset != "Crazy/By_mactep_kot_new_mini":
             assert ('"text" follows [Roleplay Actions]' in prompt) == enabled
             assert ('"text" must contain ONLY spoken words' in prompt) == (not enabled)
-        assert post.process(reply) == (reply if enabled else "Привет. Поправляет рукав.")
+        assert ("Avoid recycling recent lines or gestures." in prompt) == enabled
+        assert Character.process_dialogue_text(character, reply) == (reply if enabled else "Привет.")
         assert "roleplay_mode" not in variables and "roleplay_enabled" not in variables
         for style, phrase in [
-            (RoleplayMode.SUBTLE, "Occasionally add one short gesture"),
-            (RoleplayMode.EXPRESSIVE, "Use short action beats regularly"),
-            (RoleplayMode.FULL, "A purely nonverbal reply is allowed"),
+            (RoleplayMode.SUBTLE, "Add at most one short gesture"),
+            (RoleplayMode.EXPRESSIVE, "Include one short action beat"),
+            (RoleplayMode.FULL, "two or three distinct action beats"),
         ]:
             assert (phrase in prompt) == (mode == style)
 

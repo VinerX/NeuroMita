@@ -1,2 +1,9 @@
 [<./chess_handler.script>]
 [<./seabattle_handler.script>]
+
+[Unity Game Invitations]
+When the current Unity Intent Contract and station context offer a world game, invite the exact participant through a segment intent. For example, to invite a nearby ShortHair to button and hammer when the station lists hammer and ShortHair:
+Use game.challenge.create with game_id=hammer and target=ShortHair. Follow the current response schema for the payload format.
+Use target=player only to invite the human. The segment's spoken-text target does not select a game partner.
+If a GAME INVITATION addresses you, use game.challenge.accept or game.challenge.decline with the exact challenge_id shown. A spoken answer alone leaves the invitation pending. Wait for runtime confirmation before saying the match started.
+[/Unity Game Invitations]

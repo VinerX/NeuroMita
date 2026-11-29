@@ -46,8 +46,8 @@ ENDIF
 
 IF response_segment_start_game == True AND response_segment_end_game == True THEN
     SET LOCAL p_schema_game_fields = """
-      "start_game": "game_id",
-      "end_game": "game_id","""
+      "start_game": "python_game_id",
+      "end_game": "python_game_id","""
 ELSE
     SET LOCAL p_schema_game_fields = ""
 ENDIF

@@ -10,6 +10,7 @@ from copy import deepcopy
 
 from DSL.path_resolver import LocalPathResolver
 from DSL.post_dsl_engine import PostDslInterpreter
+from domain.roleplay import roleplay_spoken_text
 from utils import clamp
 from core.character_locks import character_lock
 from core.events import get_event_bus, Events
@@ -438,6 +439,15 @@ class Character:
             except Exception:
                 logger.error(msg)
 
+    def process_dialogue_text(self, text: str) -> str:
+        if (
+            self.char_id.casefold() != "gamemaster"
+            and self.dsl_interpreter.get_prompt_feature("roleplay_enabled") is False
+            and "*" in text
+        ):
+            text = roleplay_spoken_text(text)
+        return self.post_dsl_interpreter.process(text)
+
     def process_response_nlp_commands(self, response: str, save_as_missed=False) -> str:
         original_response_for_log = (
             response[:200] + "..." if len(response) > 200 else response
@@ -447,7 +457,7 @@ class Character:
         )
 
         try:
-            response = self.post_dsl_interpreter.process(response)
+            response = self.process_dialogue_text(response)
             processed_response_for_log = (
                 response[:200] + "..." if len(response) > 200 else response
             )
@@ -558,7 +568,7 @@ class Character:
         # 1. Apply text PostDSL rules (Remove Asterisks etc.) to each segment
         try:
             for seg in structured.segments:
-                seg.text = self.post_dsl_interpreter.process(seg.text)
+                seg.text = self.process_dialogue_text(seg.text)
         except Exception as e:
             logger.error(
                 f"[{self.char_id}] Error in PostDSL text processing for segments: {format_exception(e)}",

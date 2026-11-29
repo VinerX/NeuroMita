@@ -315,8 +315,8 @@ class ResponseSegment(BaseModel):
         ),
     )
 
-    start_game: Optional[str] = Field(default=None, description="Game ID to start")
-    end_game: Optional[str] = Field(default=None, description="Game ID to end")
+    start_game: Optional[str] = Field(default=None, description="Python-hosted game ID to start, such as chess or seabattle. Unity station games use game.challenge.create.")
+    end_game: Optional[str] = Field(default=None, description="Python-hosted game ID to end.")
     target: Optional[str] = Field(
         default=None,
         description=(
