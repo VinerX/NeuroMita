@@ -753,6 +753,51 @@ def _runner_with_provider(presets, provider_manager):
     return runner
 
 
+@pytest.mark.parametrize(
+    ("models", "expected_calls"),
+    [
+        (("busy", "available"), ["busy", "available"]),
+        (("busy",), ["busy", "busy"]),
+        (("busy", "busy"), ["busy", "busy"]),
+    ],
+)
+def test_busy_service_prefers_distinct_fallback_over_local_retry(models, expected_calls):
+    calls = []
+
+    class ProviderManager:
+        def generate(self, req):
+            calls.append(req.model)
+            if len(calls) == 1:
+                raise LLMProviderError(
+                    provider=req.provider_name,
+                    friendly_message="Service unavailable",
+                    retryable=True,
+                    status_code=503,
+                )
+            return LLMResponse(text="ok", model=req.model, provider_name=req.provider_name)
+
+        def close(self):
+            return None
+
+    runner = _runner_with_provider([_runner_preset(model) for model in models], ProviderManager())
+    try:
+        response = runner.run(
+            messages=[],
+            preset_id=None,
+            stream_callback=None,
+            build_request=lambda _preset, model: LLMRequest(
+                model=model, messages=[], api_url="http://localhost:1234/v1", provider_name="common"
+            ),
+            max_attempts=2,
+            retry_delay=0.0,
+            request_timeout=1.0,
+        )
+        assert response is not None and response.text == "ok"
+        assert calls == expected_calls
+    finally:
+        runner.close()
+
+
 def test_stream_timeout_before_body_allows_fallback_preset():
     calls = []
 

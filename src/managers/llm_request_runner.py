@@ -107,6 +107,10 @@ class LLMRequestRunner:
             return LLMResponse(text=None, error_message="Empty preset chain (no main, no fallbacks).")
 
         total_presets = len(preset_chain)
+        capacity_targets = [
+            (preset.provider_name, preset.api_url.rstrip("/"), preset.api_model)
+            for preset in preset_chain
+        ] if total_presets > 1 else []
         last_response: Optional[LLMResponse] = None
         stream_channel_holder: list[Optional[StreamEventChannel]] = [None]
         for chain_idx, base_preset in enumerate(preset_chain, start=1):
@@ -130,6 +134,10 @@ class LLMRequestRunner:
                 suppress_failure_events=bool(suppress_failure_events),
                 chain_pos=chain_idx,
                 chain_total=total_presets,
+                capacity_fallback_available=any(
+                    target != capacity_targets[chain_idx - 1]
+                    for target in capacity_targets[chain_idx:]
+                ),
                 stream_channel_holder=stream_channel_holder,
                 trace_id=trace_id,
                 operation_cancellation=cancellation,
@@ -185,6 +193,7 @@ class LLMRequestRunner:
         chain_pos: int,
         chain_total: int,
         stream_channel_holder: list[Optional[StreamEventChannel]],
+        capacity_fallback_available: bool = False,
         trace_id: str | None = None,
         operation_cancellation: CancellationToken | None = None,
     ) -> LLMResponse:
@@ -377,6 +386,17 @@ class LLMRequestRunner:
                     else "stream.interrupted_after_body_started"
                 )
                 self.last_error.phase = self.last_error.phase or "stream"
+
+            if (
+                capacity_fallback_available
+                and not self._abort_chain
+                and self.last_error is not None
+                and self.last_error.retryable
+                and self.last_error.status_code == 503
+            ):
+                finish_attempt(result="fallback", error_type=attempt_error_type or type(self.last_error).__name__)
+                logger.warning("%s Service unavailable (503); advancing to fallback without another attempt.", preset_tag)
+                break
 
             should_retry = bool(
                 attempt < max_attempts and (
