@@ -951,8 +951,9 @@ class ChatController(ChatService, GenerationActivityService):
                 return None
 
             task_response_text = " " if structured_game_master_result and not response_text else response_text
-            task_structured_data = None if exact_scope is not None else structured_data
-            if exact_scope is not None:
+            exact_gameplay = exact_scope is not None and (game_state or {}).get("hardcore_gameplay") is True
+            task_structured_data = structured_data if exact_scope is None or exact_gameplay else None
+            if exact_scope is not None and not exact_gameplay:
                 control_plane_trusted = False
                 structured_parse_level = ""
             if exact_scope is None and task_uid and not supports_interim_tool_speech(task_uid) and getattr(result, "tool_preludes", ()):

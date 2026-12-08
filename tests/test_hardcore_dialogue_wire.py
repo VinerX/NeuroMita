@@ -166,6 +166,32 @@ class HardcoreDialogueWireTests(unittest.IsolatedAsyncioTestCase):
         grouped["participants"] = ["kind-b"]
         self.assertEqual((await self.request(grouped))["status"], "ABORTED")
 
+    async def test_exact_gameplay_turn_includes_voice_and_only_validated_game_channels(self):
+        self.sessions.direct_text_preview = True
+        actor = await self.bind("kind-a")
+        request = self.turn_request(actor, "gameplay-turn")
+        request["context"]["exact_gameplay_context"] = "You are in the hall."
+        update = await self.request(request)
+        self.assertEqual(update["status"], "PENDING")
+        task = self.tasks.get_task(update["uid"])
+        self.assertIs(task.data["policy"]["allow_voiceover"], True)
+        self.assertIs(task.data["hardcore_gameplay"], True)
+        event = self.server.event_bus.emit.call_args.args[1]
+        self.assertEqual(event["system_input"], "You are in the hall.")
+        self.assertEqual(event["character_id"], actor.owner_id)
+        self.assertEqual(event["game_state"], {"hardcore_gameplay": True})
+        segment = {"text": "I'll walk there.", "intents": [{"type": "actor.walk_to_target",
+                   "payload": {"target": "room:Hall"}}]}
+        self.tasks.update_task_status(task.uid, TaskStatus.SUCCESS, {
+            "response": "I'll walk there.", "voiceover_path": "owned.ogg",
+            "control_plane_trusted": True, "memory_add": ["private"],
+            "segments": [{**segment, "target": "Kind", "commands": ["ignored"]}],
+        })
+        result = (await self.request({"action": "get_task_status", "task_uid": task.uid}))["result"]
+        self.assertEqual(result["segments"], [segment])
+        self.assertEqual(result["voiceover_path"], "owned.ogg")
+        self.assertNotIn("memory_add", result)
+
     async def test_bad_stamp_foreign_game_and_canonical_turn_never_generate(self):
         a = await self.bind("kind-a")
         self.server.active_connections["desktop"] = CaptureWriter()

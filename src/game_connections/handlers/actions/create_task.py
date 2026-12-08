@@ -439,18 +439,21 @@ class CreateTaskAction:
             if ctx.server._should_block_event(event_type):
                 await ctx.server._send_aborted_update(ctx.client_id, event_type, template_id, req_id=req_id)
                 return
-            # No type-derived observation snapshot or cross-actor audiences enter this
-            # first route. Only the player's line and the owner's stored context do.
+            gameplay_context = context.get("exact_gameplay_context")
+            gameplay = (isinstance(gameplay_context, str) and
+                        0 < len(gameplay_context.strip()) <= 131_072)
             policy = resolve_policy(model_event_type="chat").to_dict()
             policy.update(allow_streaming=False, echo_to_ui=False)
-            if hardcore.direct_text_preview is True:
+            if hardcore.direct_text_preview and not gameplay:
                 policy["allow_voiceover"] = False
             await _dispatch_task(
                 server=ctx.server, event_bus=ctx.event_bus, ctx=ctx, task_type="chat",
                 model_event_type="chat", policy_dict=policy, user_input=message,
-                system_input="", images=[], character_id=scope.owner_id,
+                system_input=gameplay_context if gameplay else "", images=[], character_id=scope.owner_id,
                 character_stats={}, sender="Player", participants=[], req_id=req_id,
                 origin_message_id=None, event_type="answer", player_message_source=PlayerMessageSource.GAME.value,
+                game_state={"hardcore_gameplay": True} if gameplay else None,
+                extra_task_data={"hardcore_gameplay": True} if gameplay else None,
                 hardcore_scope=scope, hardcore=hardcore, abort_reason="Could not start exact Hardcore dialogue",
             )
         except (InvalidTimelineOperation, TimelineConflict, StateUnavailable) as error:

@@ -5,7 +5,7 @@ from schemas.structured_response import RESPONSE_PROTOCOL_VERSION
 
 
 def hardcore_task_body(task, scope, *, expired=False):
-    """The first exact player turn has a speech-only surface, never a command plan."""
+    """Expose the current actor's speech and validated Unity response channels."""
     data = task.data
     source = task.to_dict()
     visible = {}
@@ -17,6 +17,16 @@ def hardcore_task_body(task, scope, *, expired=False):
                 value = result.get(key)
                 if isinstance(value, str):
                     visible[key] = value
+            if data.get("hardcore_gameplay") is True and result.get("control_plane_trusted") is True:
+                segments = result.get("segments")
+                if isinstance(segments, list):
+                    fields = {"text", "intents", "emotions", "animations", "idle_animations",
+                              "movement_modes", "visual_effects", "clothes", "music",
+                              "interactions", "face_params", "hint", "allow_sleep"}
+                    visible["segments"] = [
+                        {key: value for key, value in segment.items() if key in fields}
+                        for segment in segments if isinstance(segment, dict)
+                    ]
             if visible:
                 visible["response_protocol_version"] = RESPONSE_PROTOCOL_VERSION
     status = TaskStatus.CANCELLED.value if expired else source["status"]

@@ -1725,7 +1725,8 @@ class ModelController(GenerationService, ModelStateService):
         effective_capabilities["schema_reasoning"] = self._resolve_preset_bool(
             effective_preset, "schema_reasoning", "SCHEMA_REASONING", default=False
         )
-        effective_capabilities["hardcore_exact_speech_only"] = exact
+        effective_capabilities["hardcore_exact_memory"] = exact
+        effective_capabilities["hardcore_gameplay"] = exact and (request.game_state or {}).get("hardcore_gameplay") is True
         effective_capabilities["action_memory"] = not exact and bool(
             self.settings.get("ENABLE_ACTION_MEMORY", False)
         )
@@ -2559,14 +2560,18 @@ class ModelController(GenerationService, ModelStateService):
                 control_plane_trusted=False,
             )
 
-        exact = bool((capabilities or {}).get("hardcore_exact_speech_only"))
+        exact = bool((capabilities or {}).get("hardcore_exact_memory"))
         if exact:
-            from schemas.structured_response import ResponseSegment, StructuredResponse
+            from schemas.structured_response import StructuredResponse
 
-            structured = StructuredResponse(segments=[
-                ResponseSegment(text=text) for segment in structured.segments
-                if (text := _hardcore_speech_text(segment.text))
-            ])
+            gameplay = (capabilities or {}).get("hardcore_gameplay") and parse_outcome.control_plane_trusted
+            segments = []
+            for segment in structured.segments:
+                text = _hardcore_speech_text(segment.text)
+                if text or (gameplay and segment.intents):
+                    segments.append(segment.model_copy(update={"text": text, "target": None}) if gameplay
+                                    else type(segment)(text=text))
+            structured = StructuredResponse(segments=segments)
         profile = (capabilities or {}).get("structured_response_profile")
         tool_mode = ((capabilities or {}).get('tool_mode') or {}).get('effective', '')
         try:
