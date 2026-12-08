@@ -19,7 +19,10 @@ from services.contracts import (
     ASRCaptureState,
     SpeechService,
 )
+from services.unity_sessions import UnitySessions
 from ui.widgets.chat_panel_presentation import (
+    ChatModeSelected,
+    ChatRefreshHardcore,
     ChatCaptureScreenRequested,
     ChatClearStagedRequested,
     ChatImagesStaged,
@@ -50,6 +53,8 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         self._capture_timer.setInterval(800)
         self._capture_timer.timeout.connect(self._refresh_capture)
         self._capture_timer.start()
+        self._hardcore_revision = None
+        self._capture_timer.timeout.connect(self._refresh_hardcore_view)
         self.track_subscription(self._bus.subscribe(
             Events.Speech.ASR_CAPTURE_CHANGED, self._on_capture_changed, weak=False,
         ))
@@ -90,6 +95,16 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         if isinstance(intent, ChatPanelActivated):
             self._refresh_capture()
             self.refresh()
+            self._refresh_hardcore_view()
+            return
+        if isinstance(intent, ChatModeSelected):
+            self._set_hardcore_view(intent.hardcore, self.state.hardcore_active)
+            self._refresh_hardcore_view()
+            return
+        if isinstance(intent, ChatRefreshHardcore):
+            self._refresh_hardcore_view()
+            return
+        if self.state.read_only:
             return
         if isinstance(intent, ChatMicrophoneToggled):
             self._toggle_microphone()
@@ -113,6 +128,37 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
             return
         if isinstance(intent, ChatCaptureScreenRequested):
             self._capture_screen()
+
+    def _set_hardcore_view(self, selected: bool, active: bool) -> None:
+        if (selected, active) == (self.state.hardcore_selected, self.state.hardcore_active):
+            return
+        entering_read_only = (selected or active) and not self.state.read_only
+        if entering_read_only:
+            self._capture_requested = False
+            speech = services().get_optional(SpeechService)
+            if speech is not None:
+                speech.release_radio_capture(self._capture_session)
+        self.update_state(hardcore_selected=selected, hardcore_active=active)
+
+    def _refresh_hardcore_view(self) -> None:
+        selected = self.state.hardcore_selected
+        revision = self._hardcore_revision
+
+        def worker():
+            sessions = services().get_optional(UnitySessions)
+            if sessions is None:
+                return False, None, ()
+            return sessions.desktop_hardcore_view(transcript=selected, known_revision=revision)
+
+        def applied(result):
+            active, new_revision, transcript = result
+            self._set_hardcore_view(self.state.hardcore_selected, active)
+            if self.state.read_only and transcript is not None:
+                self._hardcore_revision = new_revision
+                if transcript != self.state.hardcore_transcript:
+                    self.update_state(hardcore_transcript=transcript)
+
+        self.run_coalesced("desktop-hardcore-view", worker, applied)
 
     def refresh(self) -> None:
         def worker() -> tuple[str, tuple[str, str] | None, bool, int]:
@@ -292,6 +338,8 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         )
 
     def _stage_images(self, images: tuple[bytes, ...]) -> None:
+        if self.state.read_only:
+            return
         normalized = tuple(bytes(item) for item in images if item)
         if not normalized:
             return

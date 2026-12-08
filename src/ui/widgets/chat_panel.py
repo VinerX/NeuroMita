@@ -14,6 +14,8 @@ from PyQt6.QtWidgets import (
     QLabel,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
+    QTextBrowser,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -28,6 +30,8 @@ from ui.widgets.chat_panel_presentation import (
     ChatImagesStaged,
     ChatInputChanged,
     ChatMicrophoneToggled,
+    ChatModeSelected,
+    ChatRefreshHardcore,
     ChatOpenHistoryRequested,
     ChatPanelActions,
     ChatPanelActivated,
@@ -90,6 +94,10 @@ class ChatPanel(QWidget):
         self._actions.surface_ready(self)
 
     @property
+    def read_only(self) -> bool:
+        return self._state.read_only
+
+    @property
     def staged_images(self) -> list[bytes]:
         return self._staged_images
 
@@ -106,13 +114,41 @@ class ChatPanel(QWidget):
             source_label = format_runtime_source(state.dialogue_snapshot)
             self._conversation_source_label.setText(source_label)
             self._conversation_source_label.setVisible(bool(source_label))
+        read_only = state.read_only
+        if self._conversation_title_label is not None:
+            self._sandbox_mode.setChecked(not read_only)
+            self._sandbox_mode.setEnabled(not state.hardcore_active)
+            self._hardcore_mode.setChecked(read_only)
+            self._history_button.setVisible(not read_only)
+            self._clear_button.setVisible(not read_only)
+            self._composer.setVisible(not read_only)
+            self.chat_window.setVisible(not read_only)
+            self._transcript.setVisible(read_only)
+            self._read_only_notice.setVisible(read_only)
+            if read_only:
+                self._conversation_title_label.setText(_("Диалог в хардкоре", "Hardcore conversation"))
+                self._conversation_source_label.hide()
+                self._render_hardcore_transcript(state.hardcore_transcript)
         self.composer_warning_label.setText(state.warning)
         self.composer_bar.setVisible(not state.blocked)
         self.composer_warning.setVisible(state.blocked)
         cancel_mode = state.active_generation_count > 0
         self._set_send_button_mode(cancel_mode)
-        self.send_button.setEnabled(cancel_mode or state.can_submit)
+        self.send_button.setEnabled(not read_only and (cancel_mode or state.can_submit))
+        self.user_entry.setReadOnly(read_only)
         self._render_microphone(state)
+
+    def _render_hardcore_transcript(self, messages) -> None:
+        if messages == self._shown_transcript:
+            return
+        text = "\n\n".join(f"{speaker} · {time}\n{content}" if time else f"{speaker}\n{content}"
+                            for _, time, speaker, content in messages)
+        bar = self._transcript.verticalScrollBar()
+        follow_end = bar.value() == bar.maximum()
+        old_position = bar.value()
+        self._transcript.setPlainText(text)
+        bar.setValue(bar.maximum() if follow_end else old_position)
+        self._shown_transcript = messages
 
     def _render_microphone(self, state: ChatPanelState) -> None:
         capture = state.capture
@@ -193,6 +229,8 @@ class ChatPanel(QWidget):
         return QIcon(pixmap)
 
     def _on_send_button_clicked(self) -> None:
+        if self.read_only:
+            return
         if self._state.active_generation_count > 0:
             self._actions.cancel_active_generations()
             return
@@ -355,7 +393,7 @@ class ChatPanel(QWidget):
         strip.setObjectName("ChatConversationStrip")
         layout = QHBoxLayout(strip)
         layout.setContentsMargins(14, 8, 14, 8)
-        layout.setSpacing(14)
+        layout.setSpacing(10)
 
         heart = QLabel()
         heart.setPixmap(qta.icon("fa6s.heart", color="#ff7eb6").pixmap(14, 14))
@@ -363,7 +401,9 @@ class ChatPanel(QWidget):
 
         title = QLabel("")
         title.setObjectName("ChatStripTitle")
-        layout.addWidget(title, 0, Qt.AlignmentFlag.AlignVCenter)
+        title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        title.setMinimumWidth(125)
+        layout.addWidget(title, 1, Qt.AlignmentFlag.AlignVCenter)
         self._conversation_title_label = title
 
         source_label = QLabel("")
@@ -371,9 +411,27 @@ class ChatPanel(QWidget):
         source_label.setVisible(False)
         layout.addWidget(source_label, 0, Qt.AlignmentFlag.AlignVCenter)
         self._conversation_source_label = source_label
-        layout.addStretch(1)
+        mode_switch = QFrame()
+        mode_switch.setObjectName("ChatHistoryModeSwitch")
+        modes = QHBoxLayout(mode_switch)
+        modes.setContentsMargins(2, 2, 2, 2)
+        modes.setSpacing(2)
+        layout.addWidget(mode_switch, 0, Qt.AlignmentFlag.AlignVCenter)
+        for label_ru, label_en, hardcore in (("Песочница", "Sandbox", False), ("Хардкор", "Hardcore", True)):
+            button = tr_set(QPushButton(), label_ru, label_en, "setText")
+            button.setObjectName("ChatHistoryMode")
+            button.setCheckable(True)
+            button.setAutoExclusive(True)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(lambda _, mode=hardcore: self._view_model.dispatch(ChatModeSelected(mode)))
+            modes.addWidget(button)
+            if hardcore:
+                self._hardcore_mode = button
+            else:
+                self._sandbox_mode = button
 
         history_button = QPushButton()
+        self._history_button = history_button
         tr_set(history_button, "История", "History", "setText")
         history_button.setObjectName("ChatStripGhostButton")
         history_button.setIcon(qta.icon("fa6s.database", color="#ffd2ec"))
@@ -392,17 +450,25 @@ class ChatPanel(QWidget):
         refresh_button.setObjectName("ChatStripGhostButton")
         refresh_button.setIcon(qta.icon("fa6s.rotate", color="#ffd2ec"))
         refresh_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        refresh_button.clicked.connect(self._actions.reload_history)
+        refresh_button.clicked.connect(self._refresh_history)
         layout.addWidget(refresh_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
         clear_button = QPushButton()
-        tr_set(clear_button, "Очистить чат", "Clear chat", "setText")
+        self._clear_button = clear_button
+        tr_set(clear_button, "Очистить", "Clear", "setText")
+        tr_set(clear_button, "Очистить чат", "Clear chat", "setToolTip")
         clear_button.setObjectName("ChatStripGhostButton")
         clear_button.setIcon(qta.icon("fa6s.trash", color="#ffd2ec"))
         clear_button.setCursor(Qt.CursorShape.PointingHandCursor)
         clear_button.clicked.connect(self._actions.clear_chat)
         layout.addWidget(clear_button, 0, Qt.AlignmentFlag.AlignVCenter)
         return strip
+
+    def _refresh_history(self) -> None:
+        if self.read_only:
+            self._view_model.dispatch(ChatRefreshHardcore())
+        else:
+            self._actions.reload_history()
 
     def _build_composer(self) -> QWidget:
         wrapper = QWidget()
@@ -564,4 +630,15 @@ class ChatPanel(QWidget):
         self.scroll_to_bottom_anim = self.chat_window._scroll_btn._opacity_anim
         self.mita_status = MitaStatusWidget(self.chat_window)
 
-        layout.addWidget(self._build_composer())
+        self._transcript = QTextBrowser()
+        self._transcript.setObjectName("ChatHardcoreTranscript")
+        self._transcript.document().setDocumentMargin(12)
+        self._transcript.setOpenLinks(False)
+        self._shown_transcript = None
+        layout.addWidget(self._transcript, 1)
+        self._read_only_notice = tr_set(QLabel(), "Только просмотр. Писать можно в игре.",
+                                        "Read only. Send messages in the game.", "setText")
+        self._read_only_notice.setObjectName("ChatStripSourceBadge")
+        layout.addWidget(self._read_only_notice)
+        self._composer = self._build_composer()
+        layout.addWidget(self._composer)

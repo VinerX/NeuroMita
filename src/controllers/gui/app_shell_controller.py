@@ -25,6 +25,7 @@ from services.contracts import (
     SpeechService,
     TelegramService,
 )
+from services.unity_sessions import UnitySessions
 from utils import getTranslationVariant as _
 
 from .async_runner import dispatch_to_gui, run_async
@@ -178,15 +179,22 @@ class AppShellController:
             return draft, True
         return f"{explicit}\n{draft}", True
 
+    def _chat_history_only(self) -> bool:
+        if getattr(self._view, "chat_history_only", False) is True:
+            return True
+        sessions = services().get_optional(UnitySessions)
+        return sessions is not None and sessions.active_requires_exact_actor_memory()
+
     def voice_autosend_ready(self) -> bool:
         """Можно ли прямо сейчас отправить накопленный в поле ввода голос."""
-        if not self.backend_ready:
+        if not self.backend_ready or self._chat_history_only():
             return False
         audio = services().get_optional(AudioStateService)
         return not (audio and audio.is_waiting_answer())
 
     def cancel_active_generations(self) -> None:
-        self._event_bus.emit(Events.Chat.CANCEL_ACTIVE_GENERATIONS)
+        if not self._chat_history_only():
+            self._event_bus.emit(Events.Chat.CANCEL_ACTIVE_GENERATIONS)
 
     def send_message(
         self,
@@ -205,6 +213,9 @@ class AppShellController:
                     "The backend is still starting. Retry after initialization completes.",
                 )
             )
+            return False
+
+        if self._chat_history_only():
             return False
 
         from_entry = user_input is None
@@ -296,6 +307,8 @@ class AppShellController:
         from_entry: bool,
         clear_entry_after_send: bool,
     ) -> None:
+        if self._chat_history_only():
+            return
         settings = use(SettingsService)
         current_image_data = list(screen_frames)
         all_image_data = (

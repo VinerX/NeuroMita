@@ -23,6 +23,13 @@ class ChatPanelState:
     dialogue_snapshot: DialogueRuntimeSnapshot | None = None
     capture: ASRCaptureState = ASRCaptureState()
     capture_owned: bool = False
+    hardcore_selected: bool = False
+    hardcore_active: bool = False
+    hardcore_transcript: tuple[tuple[int, str, str, str], ...] = ()
+
+    @property
+    def read_only(self) -> bool:
+        return self.hardcore_selected or self.hardcore_active
 
     @property
     def asr_busy(self) -> bool:
@@ -30,7 +37,7 @@ class ChatPanelState:
 
     @property
     def can_submit(self) -> bool:
-        return self.can_send and not self.asr_busy
+        return self.can_send and not self.read_only and not self.asr_busy
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +54,16 @@ class ChatPanelActions:
     open_settings: Callable[[str], Any]
     show_image: Callable[[bytes], Any]
     surface_ready: Callable[[Any], Any]
+
+
+@dataclass(frozen=True, slots=True)
+class ChatModeSelected(UiIntent):
+    hardcore: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ChatRefreshHardcore(UiIntent):
+    pass
 
 
 @dataclass(frozen=True, slots=True)

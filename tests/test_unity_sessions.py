@@ -491,6 +491,11 @@ class UnitySessionTests(unittest.TestCase):
         self.assertEqual(self.runtime.timeline.event(message.event_id), message)
         self.service.assert_actor_memory(actor)
 
+        active, revision, transcript = self.service.desktop_hardcore_view()
+        self.assertTrue(active)
+        self.assertEqual(transcript[0][2:], ("Kind", "Persisted reply"))
+        self.assertEqual(self.service.desktop_hardcore_view(known_revision=revision), (True, revision, None))
+
         other = "hc_actor_" + "a" * 64 + "_0"
         self.runtime.timeline.publish(EventKind.CHARACTER_MESSAGE, {"content": "Wrong actor"},
                                       actor_id=other, observers=(other,), key="unknown-owner")

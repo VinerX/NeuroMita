@@ -1235,6 +1235,8 @@ class SandboxPage(QWidget):
         self._refresh_debug_summary()
 
     def _open_selected_character_history(self):
+        if getattr(getattr(self, "_chat_panel", None), "read_only", False):
+            return
         combo = self._chat_character_combobox
         character_id = combo.currentText().strip() if combo is not None else ""
         self._view_model.dispatch(SandboxOpenHistoryRequested(character_id))
@@ -2207,6 +2209,8 @@ class SandboxPage(QWidget):
         self._page_actions.view_last_context()
 
     def _on_reset_character(self) -> None:
+        if getattr(getattr(self, "_chat_panel", None), "read_only", False):
+            return
         char_id = self._get_current_character_id()
         if not char_id:
             return

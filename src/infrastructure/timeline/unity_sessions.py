@@ -114,6 +114,14 @@ class SQLiteUnitySessions:
             return conn.execute("SELECT actor_id, epoch FROM timeline_unity_actor_memory WHERE session_id=?",
                                 (session_id,)).fetchall()
 
+    def actor_memory_view(self, session_id):
+        with closing(self._factory()) as conn:
+            return conn.execute(
+                "SELECT actor_id, template_id, epoch FROM timeline_unity_actor_memory "
+                "WHERE session_id=? AND pending_death_id IS NULL ORDER BY actor_id",
+                (session_id,),
+            ).fetchall()
+
     def bind_actor_memory(self, session_id, actor_id, template_id):
         with closing(self._factory()) as conn:
             conn.execute("BEGIN IMMEDIATE")

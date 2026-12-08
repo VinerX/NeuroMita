@@ -343,3 +343,34 @@ def test_desktop_can_reclaim_microphone_after_game_and_stale_commands_cannot():
     assert not gate.radio(active=True, session_id="desktop", generation=1)
     assert gate.radio(active=True, session_id="desktop", generation=3)
     assert gate.snapshot()["active"] and gate.snapshot()["target"] == "desktop"
+
+
+def test_hardcore_chat_can_read_and_refresh_but_cannot_send_or_clear(app):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
+
+    from ui.widgets.chat_panel_presentation import ChatModeSelected, ChatRefreshHardcore
+
+    vm = ComposerViewModel()
+    actions = ChatPanelActions(*(Mock() for _ in range(7)))
+    panel = ChatPanel(None, vm, actions)
+    panel.show()
+    panel._hardcore_mode.click()
+    assert vm.dispatch.call_args.args[0] == ChatModeSelected(True)
+    panel.render(replace(vm.state, hardcore_selected=True, can_send=True, active_generation_count=1,
+                         hardcore_transcript=((1, "12:00", "Kind", "Hello from the game"),)))
+    app.processEvents()
+    assert panel._transcript.isVisible() and panel._transcript.isReadOnly()
+    assert "Hello from the game" in panel._transcript.toPlainText()
+    assert panel._composer.isHidden() and panel._clear_button.isHidden()
+    QTest.keyClick(panel.user_entry, Qt.Key.Key_Return)
+    panel._on_send_button_clicked()
+    actions.send_message.assert_not_called()
+    actions.cancel_active_generations.assert_not_called()
+    panel._refresh_history()
+    assert isinstance(vm.dispatch.call_args.args[0], ChatRefreshHardcore)
+    panel.render(replace(vm.state, hardcore_active=True))
+    assert not panel._sandbox_mode.isEnabled()
+    panel.render(replace(vm.state, can_send=True))
+    assert panel._composer.isVisible() and panel._transcript.isHidden()
+    panel.close()

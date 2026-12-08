@@ -1121,6 +1121,10 @@ class AppWindowBase(QMainWindow):
             return
         self.staged_image_data.clear()
 
+    @property
+    def chat_history_only(self) -> bool:
+        return self._chat_panel_view is not None and self._chat_panel_view.read_only
+
     def send_message(
         self,
         system_input: str = "",
@@ -1136,7 +1140,7 @@ class AppWindowBase(QMainWindow):
             trace_id=trace_id,
             merge_input_from_entry=merge_input_from_entry,
         )
-        if result is False:
+        if result is False and not self.chat_history_only:
             self.show_send_error(_("Backend недоступен.", "Backend is unavailable."))
         return result
 

@@ -656,6 +656,30 @@ QPushButton#ChatStripGhostButton {
     font-weight: 600;
 }
 
+QFrame#ChatHistoryModeSwitch {
+    background: #0c0a17;
+    border: 1px solid #39253a;
+    border-radius: 12px;
+}
+QPushButton#ChatHistoryMode {
+    background: transparent;
+    border: 0;
+    border-radius: 9px;
+    color: #c493b3;
+    padding: 3px 7px;
+    font-size: 11px;
+}
+QPushButton#ChatHistoryMode:checked {
+    background: #61304f;
+    color: #fff0fb;
+}
+QTextBrowser#ChatHardcoreTranscript {
+    background: #0c0b18;
+    color: #f0dfeb;
+    border: 1px solid #241e31;
+    border-radius: 12px;
+    font-size: 13px;
+}
 QPushButton#ChatStripGhostButton:hover {
     background-color: rgba({accent_rgb}, 0.10);
     border: 1px solid rgba({accent_rgb}, 0.28);
