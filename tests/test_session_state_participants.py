@@ -75,6 +75,32 @@ class StateParticipantTests(unittest.TestCase):
         if self.previous_barrier is not None:
             services().register(StateBarrier, self.previous_barrier)
 
+    def test_pristine_initialization_keeps_canon_but_not_acquired_state(self):
+        old = self.runtime.selection.branch_id
+        a = self.resources.memory_for("A")
+        b = self.resources.memory_for("B")
+        a.seed_rag_memory("Authored canon for A")
+        a.add_memory("A learned in sandbox")
+        b.add_memory("B learned in sandbox")
+        self.resources.working_state_for("A").update({"focus": "old plan", "open_loops": ["one"]})
+        self.resources.reminders_for("B").add_reminder("old reminder", "2099-01-01T12:00:00")
+        self.runtime.checkpoint()
+        initial = self.coordinator.pristine_snapshot()
+
+        seed = initial.to_dict()["participants"]["character_store"]["state"]["characters"]
+        self.assertEqual([x["content"] for x in seed["A"]["memories"]], ["Authored canon for A"])
+        self.assertEqual(seed["B"]["memories"], [])
+        self.assertEqual(seed["A"]["variables"], {})
+        self.assertTrue(self.resources.working_state_for("A").snapshot())
+        self.runtime.start_session(initial_snapshot=initial)
+        self.assertEqual(self.characters["A"].variables, {"mood": 0})
+        self.assertEqual(self.characters["A"].app_vars, {})
+        self.assertEqual(self.resources.working_state_for("A").snapshot(), {})
+        self.assertEqual(self.resources.reminders_for("B").snapshot()["reminders"], [])
+        self.assertEqual([x["content"] for x in self.store.capture().to_dict()["characters"]["A"]["memories"]],
+                         ["Authored canon for A"])
+        self.assertNotEqual(self.runtime.selection.branch_id, old)
+
     def test_dirty_variables_memory_working_state_and_reminders_restore_together(self):
         self.resources.history_for("A").update_variables_batch({"mood": 1, "removed": "old"})
         memory_id = self.resources.memory_for("A").add_memory("A saved memory")

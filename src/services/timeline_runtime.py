@@ -116,6 +116,12 @@ class SessionTimelineRuntime:
             cancellation.cancel("Session timeline changed")
         return selection
 
+    def cancel_active_turns(self, reason: str) -> None:
+        with self._lock:
+            tokens = tuple(token for token, _turn in self._cancellations.values())
+        for token in tokens:
+            token.cancel(reason)
+
     def cancel_character(self, character_id: str) -> None:
         with self._lock:
             tokens = tuple(token for token, turn in self._cancellations.values()

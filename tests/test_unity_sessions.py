@@ -23,6 +23,7 @@ class Cell:
     value = "original"
     def paused(self): return nullcontext()
     def capture(self): return JsonDocument({"value": self.value})
+    def initial_state(self): return JsonDocument({"value": "pristine"})
     def validate(self, state):
         if set(state.to_dict()) != {"value"}: raise ValueError("Invalid cell")
     def apply(self, state, *, branch_id):
@@ -61,6 +62,127 @@ class UnitySessionTests(unittest.TestCase):
         operation = self.call("commit", operation_id=identity)
         self.call("ack", operation_id=identity)
         return operation
+
+    def prepare_hardcore(self, identity):
+        return self.prepare(identity, "hardcore_new", initial_world={
+            "snapshot_id": "initial_" + identity, "sha256": "b" * 64, "version": 1, "scene": "CappieHouse",
+        })
+
+    def test_ironman_initializes_from_pristine_state_and_preserves_sandbox_across_roundtrip(self):
+        sandbox = self.runtime.selection.branch_id
+        self.cell.value = "private sandbox only"
+        operation = self.prepare_hardcore("iron-start")
+        self.assertNotEqual(operation["target"]["snapshot"], operation["source_snapshot"])
+        self.assertEqual(self.cell.value, "private sandbox only", "Preparing must not clear current state")
+        self.restart()
+        run = self.finish("iron-start")
+        hardcore = run["target_branch_id"]
+        self.assertEqual(self.cell.value, "pristine")
+        self.assertNotEqual(hardcore, sandbox)
+        self.assertEqual(self.store.open_hardcore("desktop"), run["target_session_id"])
+        catalog = {row["branch_id"]: row for row in self.call("catalog")["branches"]}
+        self.assertEqual(catalog[sandbox]["game_mode"], "sandbox")
+        self.assertEqual(catalog[hardcore]["game_mode"], "hardcore")
+
+        self.cell.value = "private ironman only"
+        self.prepare("iron-exit", "resume", target_branch_id=sandbox)
+        self.finish("iron-exit")
+        self.assertEqual(self.cell.value, "private sandbox only")
+        self.cell.value = "sandbox progressed"
+        self.prepare("iron-back", "resume", target_branch_id=hardcore)
+        self.finish("iron-back")
+        self.assertEqual(self.cell.value, "private ironman only")
+        self.assertEqual(self.runtime.selection.branch_id, hardcore)
+
+    def test_ironman_rejects_fork_old_reconnect_and_direct_restore_paths(self):
+        self.prepare_hardcore("iron-start")
+        run = self.finish("iron-start")
+        hardcore = run["target_branch_id"]
+        first = self.store.checkpoints(hardcore)[0]
+        self.prepare("iron-latest")
+        self.finish("iron-latest")
+        with self.assertRaises(InvalidTimelineOperation):
+            self.prepare("fork-no", "fork")
+        with self.assertRaises(InvalidTimelineOperation):
+            self.prepare("inherit-no", "new_session")
+        with self.assertRaises(InvalidTimelineOperation):
+            self.call("reconnect", operation_id="old-no", expected_branch_id=hardcore,
+                      kind="resume", snapshot=first["snapshot"])
+        with self.assertRaises(InvalidTimelineOperation):
+            self.runtime.restore(first["checkpoint_id"])
+        with self.assertRaises(InvalidTimelineOperation):
+            self.runtime.restoration.resume_branch(hardcore, first["checkpoint_id"])
+        with self.assertRaises(InvalidTimelineOperation):
+            self.runtime.start_session(inherit_current=True)
+        self.assertIsNone(self.store.pending("desktop"))
+        self.assertFalse(self.runtime.state.poisoned)
+        self.assertEqual(self.runtime.selection.branch_id, hardcore)
+
+    def test_ironman_requires_distinct_clean_snapshot_and_one_unfinished_run(self):
+        with self.assertRaises(InvalidTimelineOperation):
+            self.prepare("missing", "hardcore_new")
+        with self.assertRaises(InvalidTimelineOperation):
+            self.prepare("not-pristine", "hardcore_new", initial_world={
+                "snapshot_id": "world_not-pristine", "sha256": "a" * 64, "version": 1, "scene": "CappieHouse",
+            })
+        original = self.runtime.selection.branch_id
+        self.prepare_hardcore("iron-first")
+        keep = self.finish("iron-first")
+        self.prepare("iron-switch-out", "resume", target_branch_id=original)
+        self.finish("iron-switch-out")
+        with self.assertRaises(InvalidTimelineOperation):
+            self.prepare_hardcore("iron-duplicate")
+        self.assertEqual(self.store.open_hardcore("desktop"), keep["target_session_id"])
+
+    def test_failed_ironman_initialization_can_abort_without_reusing_identity(self):
+        self.cell.value = "private sandbox"
+        self.cell.fail_values = {"pristine"}
+        bad = self.prepare_hardcore("iron-failed")
+        with self.assertRaises(RuntimeError):
+            self.call("commit", operation_id="iron-failed")
+        self.assertIsNotNone(self.store.hardcore_policy(bad["target_session_id"]))
+        self.call("abort", operation_id="iron-failed")
+        self.assertIsNone(self.store.open_hardcore("desktop"))
+        self.assertEqual(self.cell.value, "private sandbox")
+        self.assertEqual(self.store.hardcore_policy(bad["target_session_id"])["ended_event_id"], "aborted:iron-failed")
+        self.cell.fail_values = set()
+        self.prepare_hardcore("iron-next")
+        good = self.finish("iron-next")
+        self.assertNotEqual(good["target_session_id"], bad["target_session_id"])
+
+    def test_final_ironman_death_is_durable_and_new_run_has_new_identity(self):
+        original = self.runtime.selection.branch_id
+        self.prepare_hardcore("iron-start")
+        run = self.finish("iron-start")
+        hardcore = run["target_branch_id"]
+        old_session = run["target_session_id"]
+        def end(identity):
+            return self.call("hardcore_end", operation_id=identity, expected_branch_id=hardcore, session_id=old_session)
+        receipt = end("death-one")
+        self.assertEqual(self.store.hardcore_policy(old_session)["ended_event_id"], "death-one")
+        self.assertIsNone(self.store.open_hardcore("desktop"))
+        with self.assertRaises(StateUnavailable):
+            self.runtime.capture()
+        self.restart()
+        self.assertEqual(end("death-one"), receipt)
+        with self.assertRaises(TimelineConflict):
+            end("other-death")
+        with self.assertRaises(StateUnavailable):
+            self.runtime.capture()
+        with self.assertRaises(InvalidTimelineOperation):
+            self.prepare("resave-dead")
+        self.prepare("iron-exit", "resume", target_branch_id=original)
+        self.call("abort", operation_id="iron-exit")
+        with self.assertRaises(StateUnavailable):
+            self.runtime.capture()
+        self.prepare_hardcore("iron-second")
+        new_run = self.finish("iron-second")
+        self.assertNotEqual(new_run["target_session_id"], old_session)
+        self.assertEqual(self.cell.value, "pristine")
+        self.runtime.capture()
+        with self.assertRaises(InvalidTimelineOperation):
+            self.prepare("reload-ended", "resume", target_branch_id=hardcore)
+        self.assertEqual(end("death-one"), receipt, "Delayed resend must not affect the new game")
 
     def test_checkpoint_suspends_admission_until_ack(self):
         self.prepare("save", legacy_save_id="default")

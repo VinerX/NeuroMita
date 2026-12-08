@@ -28,6 +28,7 @@ class SessionRestoration:
         self.participants = tuple(participants)
         self.journal = journal
         self.transition_guard = None
+        self.branch_policy_guard = None
         keys = [participant.key for participant in self.participants]
         if not keys or any(not isinstance(key, str) or not key for key in keys) or len(set(keys)) != len(keys):
             raise ValueError("Snapshot participants require unique, nonempty keys")
@@ -40,6 +41,18 @@ class SessionRestoration:
             participant.key: {"version": participant.version, "state": participant.capture().to_dict()}
             for participant in self.participants
         }})
+
+    def pristine_snapshot(self) -> JsonDocument:
+        """Build a clean run without capturing, resetting or admitting the current world."""
+        components = {}
+        for participant in self.participants:
+            initial = getattr(participant, "initial_state", None)
+            if initial is None:
+                raise InvalidTimelineOperation(f"No pristine state specified for {participant.key}")
+            components[participant.key] = {"version": participant.version, "state": initial().to_dict()}
+        snapshot = JsonDocument({"snapshot_version": 1, "presence": [], "participants": components})
+        self._validate(snapshot)
+        return snapshot
 
     def _validate(self, snapshot: JsonDocument) -> dict[str, JsonDocument]:
         data = snapshot.to_dict()
@@ -77,6 +90,10 @@ class SessionRestoration:
     def _admit_transition(self):
         if self.transition_guard is not None:
             self.transition_guard()
+
+    def _admit_branch_policy(self, operation: str, **details):
+        if self.branch_policy_guard is not None:
+            self.branch_policy_guard(operation, **details)
 
     def checkpoint(self, *, key: str | None = None, label: str = "", suspend_reason: str = "",
                    expected_branch_id: str | None = None, before_capture: Callable[[], None] | None = None):
@@ -121,6 +138,7 @@ class SessionRestoration:
             if self.journal.pending(self.runtime.workspace_name) is not None:
                 raise StateUnavailable("An unfinished restore must be recovered first")
             target = SessionTimeline(self.runtime.repository, branch_id)
+            self._admit_branch_policy("resume", target=target.branch, checkpoint_id=checkpoint_id)
             checkpoint = target.event(checkpoint_id)
             if checkpoint.kind is not EventKind.CHECKPOINT:
                 raise InvalidTimelineOperation("Resume requires a full checkpoint")
@@ -143,6 +161,7 @@ class SessionRestoration:
                 raise StateUnavailable("An unfinished restore must be recovered first")
             source = SessionTimeline(self.runtime.repository, self.runtime.selection.branch_id)
             checkpoint_world = SessionTimeline(self.runtime.repository, checkpoint_branch_id or source.branch_id)
+            self._admit_branch_policy("fork", source=source.branch, target=checkpoint_world.branch)
             checkpoint = checkpoint_world.event(checkpoint_id)
             if checkpoint.kind is not EventKind.CHECKPOINT:
                 raise InvalidTimelineOperation("Restore target must be a checkpoint")
@@ -167,6 +186,7 @@ class SessionRestoration:
                 raise StateUnavailable("An unfinished restore must be recovered first")
             states = self._validate(initial_snapshot) if initial_snapshot is not None else None
             source = SessionTimeline(self.runtime.repository, self.runtime.selection.branch_id)
+            self._admit_branch_policy("new_session", source=source.branch, target_session_id=session_id)
             target = SessionTimeline.create(self.runtime.repository, session_id=session_id, branch_id=branch_id)
             if target.branch_id == source.branch_id or target.branch.head_sequence:
                 raise TimelineConflict("Session initialization cannot overwrite an existing world")

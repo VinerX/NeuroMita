@@ -32,6 +32,12 @@ class CharacterRuntimeSnapshot:
             }
         return JsonDocument({"characters": characters})
 
+    def initial_state(self) -> JsonDocument:
+        return JsonDocument({"characters": {identity: {
+            "app_vars": {}, "materialized": False, "working_state": {},
+            "reminders": {"reminders": [], "next_number": 1, "timer_remaining": {}},
+        } for identity in self.manager.get_all_characters()}})
+
     def validate(self, state: JsonDocument):
         data = state.to_dict()
         characters = data.get("characters")
@@ -74,6 +80,9 @@ class ModelContextSnapshot:
 
     def capture(self) -> JsonDocument:
         return JsonDocument(self.model.snapshot_session_context())
+
+    def initial_state(self) -> JsonDocument:
+        return JsonDocument({"game_states": {}, "shared_world_info": {}, "temporary_system_infos": {}})
 
     def validate(self, state: JsonDocument):
         self.model.validate_session_context(state.to_dict())
@@ -122,6 +131,9 @@ class GamesSnapshot:
             games[identity] = game.capture_paused_snapshot() if game else None
         public = [asdict(session) for session in mini_game_sessions().snapshot() if session.owner_character_id in games]
         return JsonDocument({"games": games, "public_sessions": public})
+
+    def initial_state(self) -> JsonDocument:
+        return JsonDocument({"games": dict.fromkeys(self.manager.get_all_characters()), "public_sessions": []})
 
     def validate(self, state: JsonDocument):
         data = state.to_dict()
@@ -175,6 +187,13 @@ class CatalogSnapshotParticipant:
         data = self.participant.capture().to_dict()
         data["_cartridges"] = self.manager.capture_cartridge_definitions()
         return JsonDocument(data)
+
+    def initial_state(self):
+        # No user-created/dynamic roster from the outgoing playthrough.
+        with self.manager.snapshot_roster_scope(()):
+            state = self.participant.initial_state().to_dict()
+        state["_cartridges"] = []
+        return JsonDocument(state)
 
     def validation_dependencies(self, state):
         self._unpack(state)

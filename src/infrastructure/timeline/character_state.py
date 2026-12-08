@@ -83,6 +83,21 @@ class SQLiteCharacterState:
                 characters[identity] = {"variables": variables, "memories": memories, "graph": graph}
         return JsonDocument({"characters": characters})
 
+    def initial_state(self) -> JsonDocument:
+        """Keep only intentionally seeded canon, not learned memory or its derived graph."""
+        characters = {}
+        with closing(self._factory()) as connection:
+            connection.execute("BEGIN")
+            for identity in sorted(self._character_ids()):
+                rows = self._rows(connection, """SELECT * FROM memories WHERE character_id=?
+                    AND type='seed_lore' AND is_deleted=0 ORDER BY eternal_id""", (identity,))
+                lore = [{key: value for key, value in row.items()
+                         if key in self._MEMORY_FIELDS and key not in {"access_count", "last_accessed"}}
+                        for row in rows]
+                characters[identity] = {"variables": {}, "memories": lore,
+                    "graph": {"entities": [], "relations": [], "aliases": []}}
+        return JsonDocument({"characters": characters})
+
     def validate(self, state: JsonDocument):
         data = state.to_dict()
         characters = data.get("characters")

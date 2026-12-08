@@ -59,3 +59,30 @@ Focused verification: `test_unity_sessions.py` (15 tests),
 These checks do not constitute Unity Play Mode or a live two-process test.
 The complete `test_*timeline*.py` selection passes 79/79 in the project's existing
 `.venv`; system Python lacks several dependencies required by that wider suite.
+
+## Hardcore development foundation (optional protocol 1 capability)
+
+A server that understands this extension adds hardcore_version: 1 to the
+catalog, and returns game_mode (sandbox by default) and game_over on branch
+rows. Older protocol 1 clients can still use their Sandbox operations.
+
+- prepare with kind=hardcore_new requires an initial_world descriptor
+  distinct from the ordinary source descriptor. The client owns its authored
+  pristine world; this server builds its initial Python snapshot from the
+  existing participants' declared defaults, including read-only seeded canon
+  but not acquired history, memory, or temporary state. It never resets the
+  source in place. The normal commit and acknowledgment are required. IDs
+  derive from the operation identity and the ledger admits one open run.
+- A Hardcore run cannot fork or initialize a derived story. Resume/reconnect
+  may use only the newest joint checkpoint, and a finished run cannot resume.
+  The same restrictions apply through the application restoration API.
+- hardcore_end requires operation_id (durable terminal event identity),
+  expected_branch_id, and session_id. It applies only to the exact active
+  Hardcore run; retransmission returns the original receipt without changing a
+  later run. It persists a terminal marker, invalidates the current state ticket,
+  and closes gameplay admission, including after process restart. A mode
+  transition is still allowed to leave the terminal run.
+- This is not a trusted client anti-cheat protocol. It does not erase memory by
+  CharacterType, and does not yet expose per-actor irreversible memory loss.
+
+There is no menu exposure of this foundation yet. Tests use temporary databases.

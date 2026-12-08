@@ -23,8 +23,56 @@ class SQLiteUnitySessions:
                     identity TEXT PRIMARY KEY, name TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS timeline_unity_legacy (
                     save_id TEXT PRIMARY KEY, branch_id TEXT NOT NULL UNIQUE);
+                CREATE TABLE IF NOT EXISTS timeline_unity_hardcore (
+                    session_id TEXT PRIMARY KEY,
+                    workspace TEXT NOT NULL,
+                    ended_event_id TEXT);
+                CREATE UNIQUE INDEX IF NOT EXISTS timeline_unity_one_open_hardcore
+                    ON timeline_unity_hardcore(workspace) WHERE ended_event_id IS NULL;
             """)
             conn.commit()
+
+    def hardcore_policy(self, session_id):
+        if not session_id:
+            return None
+        with closing(self._factory()) as conn:
+            row = conn.execute("SELECT workspace, ended_event_id FROM timeline_unity_hardcore WHERE session_id=?",
+                               (session_id,)).fetchone()
+            return {"workspace": row[0], "ended_event_id": row[1]} if row else None
+
+    def open_hardcore(self, workspace):
+        with closing(self._factory()) as conn:
+            row = conn.execute("SELECT session_id FROM timeline_unity_hardcore"
+                               " WHERE workspace=? AND ended_event_id IS NULL", (workspace,)).fetchone()
+            return row[0] if row else None
+
+    def register_hardcore(self, session_id, workspace):
+        with closing(self._factory()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT workspace, ended_event_id FROM timeline_unity_hardcore WHERE session_id=?",
+                               (session_id,)).fetchone()
+            if row and row != (workspace, None):
+                raise TimelineConflict("That Ironman run is already closed or belongs to another workspace")
+            current = conn.execute("SELECT session_id FROM timeline_unity_hardcore"
+                                   " WHERE workspace=? AND ended_event_id IS NULL", (workspace,)).fetchone()
+            if current and current[0] != session_id:
+                raise TimelineConflict("There is already an open Ironman run in this workspace")
+            conn.execute("INSERT OR IGNORE INTO timeline_unity_hardcore VALUES (?, ?, NULL)", (session_id, workspace))
+            conn.commit()
+
+    def close_hardcore(self, session_id, workspace, event_id):
+        """Keep a permanent marker; release only the matching run's open slot."""
+        with closing(self._factory()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT workspace, ended_event_id FROM timeline_unity_hardcore WHERE session_id=?",
+                               (session_id,)).fetchone()
+            if row is None:
+                return False
+            if row[0] != workspace or row[1] not in {None, event_id}:
+                raise TimelineConflict("That Ironman run was already closed by a different event")
+            conn.execute("UPDATE timeline_unity_hardcore SET ended_event_id=? WHERE session_id=?", (event_id, session_id))
+            conn.commit()
+            return True
 
     def operation(self, operation_id):
         with closing(self._factory()) as conn:

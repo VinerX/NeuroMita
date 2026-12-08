@@ -21,8 +21,11 @@ class UnitySessions:
         self._lock = RLock()
         self._control_owner = ContextVar("unity_session_control", default=None)
         self.restoration.transition_guard = self._admit_restoration
+        self.restoration.branch_policy_guard = self._admit_branch_policy
         if store.pending(self.runtime.workspace_name):
             self.runtime.state.poison("Unity session transition requires reconciliation")
+        elif self._ended_session(self.runtime.timeline.branch.session_id):
+            self.runtime.state.poison("The Ironman run has ended")
 
     @staticmethod
     def _identity(value):
@@ -52,9 +55,64 @@ class UnitySessions:
         UnitySessions._identity(value["snapshot_id"])
         return dict(value)
 
+    def _ended_session(self, session_id):
+        return bool((self.store.hardcore_policy(session_id) or {}).get("ended_event_id"))
+
+    def _settle_admission(self):
+        with self.runtime.state.bind(self.runtime.state.current_ticket()), self.runtime.state.exclusive():
+            if self._ended_session(self.runtime.timeline.branch.session_id):
+                self.runtime.state.poison("The Ironman run has ended")
+            else:
+                self.runtime.state.recovered()
+
+    def _end_hardcore(self, operation_id, request):
+        session_id = self._identity(request.get("session_id"))
+        branch_id = self._identity(request.get("expected_branch_id"))
+        branch = self.runtime.repository.get_branch(branch_id)
+        policy = self.store.hardcore_policy(session_id)
+        if not policy or policy["workspace"] != self.runtime.workspace_name or branch.session_id != session_id:
+            raise InvalidTimelineOperation("The selected Ironman run differs from Unity")
+        response = {"session_id": session_id, "branch_id": branch_id, "ended_event_id": operation_id}
+        if policy["ended_event_id"] == operation_id:
+            return response
+        if policy["ended_event_id"] or self.store.pending(self.runtime.workspace_name):
+            raise TimelineConflict("That Ironman run is already closed or there is a pending transition")
+        with self.runtime.state.exclusive():
+            if self.runtime.selection.branch_id != branch_id or self.runtime.state.poisoned:
+                raise TimelineConflict("Only the active Ironman run can be closed")
+            self.store.close_hardcore(session_id, self.runtime.workspace_name, operation_id)
+            self.runtime.state.invalidate()
+            self.runtime.state.poison("The Ironman run has ended")
+        self.runtime.cancel_active_turns("The Ironman run has ended")
+        return response
+
     def _admit_restoration(self):
         if self._control_owner.get() != get_ident() and self.store.pending(self.runtime.workspace_name):
             raise StateUnavailable("A joint Unity transition owns session restoration")
+
+    def _admit_branch_policy(self, operation, *, source=None, target=None,
+                             checkpoint_id=None, target_session_id=None):
+        target_session_id = target.session_id if target is not None else target_session_id
+        target_policy = self.store.hardcore_policy(target_session_id)
+        source_policy = self.store.hardcore_policy(source.session_id) if source is not None else None
+        if not source_policy and not target_policy:
+            return
+        if operation == "fork":
+            raise InvalidTimelineOperation("Ironman runs cannot be forked")
+        if target_policy and (target_policy["workspace"] != self.runtime.workspace_name
+                              or target_policy["ended_event_id"] is not None):
+            raise InvalidTimelineOperation("An ended or foreign Ironman run cannot be restored")
+        pending = (self.store.pending(self.runtime.workspace_name)
+                   if self._control_owner.get() == get_ident() else None)
+        initializing = bool(pending and pending["kind"] == "hardcore_new"
+                            and pending["target_session_id"] == target_session_id
+                            and (target is None or pending["target_branch_id"] == target.branch_id))
+        if operation == "new_session" and not initializing:
+            raise InvalidTimelineOperation("Ironman state cannot initialize another run")
+        if operation == "resume" and target_policy and not initializing:
+            checkpoints = self.store.checkpoints(target.branch_id)
+            if not checkpoints or checkpoints[0]["checkpoint_id"] != checkpoint_id:
+                raise InvalidTimelineOperation("Ironman can only continue from its latest joint checkpoint")
 
     def handle(self, request):
         token = self._control_owner.set(get_ident())
@@ -80,6 +138,8 @@ class UnitySessions:
                 self.store.rename(identity, self._name(request.get("name")))
                 return self.catalog()
             operation_id = self._identity(request.get("operation_id"))
+            if command == "hardcore_end":
+                return self._end_hardcore(operation_id, request)
             operation = self.store.operation(operation_id)
             if command == "reconnect":
                 return self._reconnect(operation_id, request, operation)
@@ -102,8 +162,7 @@ class UnitySessions:
                     operation["state"] = "complete"
                     self.store.put_operation(operation)
                 if self.store.pending(self.runtime.workspace_name) is None:
-                    with self.runtime.state.exclusive():
-                        self.runtime.state.recovered()
+                    self._settle_admission()
                 return operation
             raise InvalidTimelineOperation("Unknown Unity session command")
 
@@ -126,6 +185,7 @@ class UnitySessions:
         kind = request.get("kind", "resume")
         if kind not in {"resume", "fork"}:
             raise InvalidTimelineOperation("Reconnect requires resume or fork")
+        self._admit_branch_policy(kind, source=branch, target=branch, checkpoint_id=target["checkpoint_id"])
         if kind == "resume" and any(event.kind is not EventKind.CHECKPOINT for event in
                 self.runtime.timeline.events(after=target["sequence"])):
             raise InvalidTimelineOperation("The last saved world precedes later events; fork it to retain that future")
@@ -147,9 +207,11 @@ class UnitySessions:
             row = asdict(branch)
             row.update(name=names.get(branch.branch_id, "Основная ветка" if branch.parent_branch_id is None else "Ответвление"),
                        session_name=names.get(branch.session_id, "История"),
+                       game_mode="hardcore" if self.store.hardcore_policy(branch.session_id) else "sandbox",
+                       game_over=self._ended_session(branch.session_id),
                        checkpoints=self.store.checkpoints(branch.branch_id))
             branches.append(row)
-        return {"branches": branches, "active_branch_id": self.runtime.selection.branch_id,
+        return {"branches": branches, "hardcore_version": 1, "active_branch_id": self.runtime.selection.branch_id,
                 "pending": self.store.pending(self.runtime.workspace_name)}
 
     def _prepare(self, operation_id, request, operation):
@@ -160,16 +222,37 @@ class UnitySessions:
             if operation["state"] != "preparing":
                 return operation
         else:
-            if self.runtime.state.poisoned or self.store.pending(self.runtime.workspace_name):
-                raise TimelineConflict("Recover the pending transition first")
             source = self.runtime.timeline.branch
+            source_ended = self._ended_session(source.session_id)
+            if self.store.pending(self.runtime.workspace_name) or (self.runtime.state.poisoned and not source_ended):
+                raise TimelineConflict("Recover the pending operation first")
             if request.get("expected_branch_id") != source.branch_id:
                 raise TimelineConflict("The active Python branch differs from Unity")
             kind = request.get("kind")
-            if kind not in {"checkpoint", "fork", "resume", "new_session"}:
+            if kind not in {"checkpoint", "fork", "resume", "new_session", "hardcore_new"}:
                 raise InvalidTimelineOperation("Unsupported transition kind")
             snapshot = self._snapshot(request.get("snapshot"))
+            if source_ended and not (kind == "hardcore_new" or
+                kind == "resume" and request.get("target_branch_id") and request["target_branch_id"] != source.branch_id):
+                raise InvalidTimelineOperation("The ended Ironman run cannot be played again")
+            initial_python = None
+            initial_world = None
+            if kind == "hardcore_new":
+                if self.store.open_hardcore(self.runtime.workspace_name):
+                    raise InvalidTimelineOperation("There is already an open Ironman run")
+                if request.get("target_branch_id") or request.get("checkpoint_id"):
+                    raise InvalidTimelineOperation("New Ironman runs cannot use existing checkpoints")
+                initial_world = self._snapshot(request.get("initial_world"))
+                if initial_world["snapshot_id"] == snapshot["snapshot_id"] or initial_world["sha256"] == snapshot["sha256"]:
+                    raise InvalidTimelineOperation("A separate pristine Unity snapshot is required")
+                initial_python = self.restoration.pristine_snapshot().to_dict()
+            elif "initial_world" in request:
+                raise InvalidTimelineOperation("Only new Ironman runs accept a pristine Unity snapshot")
+            if kind in {"fork", "new_session"}:
+                self._admit_branch_policy(kind, source=source)
             events = request.get("runtime_events", {})
+            if source_ended and events:
+                raise InvalidTimelineOperation("The ended Ironman run can no longer admit gameplay events")
             if (not isinstance(events, dict) or len(events) > 128 or any(
                     not isinstance(character, str) or not character or len(character) > 128
                     or not isinstance(messages, list) or len(messages) > 30
@@ -201,14 +284,21 @@ class UnitySessions:
                 if kind == "resume":
                     target_branch = selected
                     target_session = self.runtime.repository.get_branch(selected).session_id
-            if kind in {"fork", "new_session"}:
+            if kind in {"fork", "resume"} and target is not None:
+                self._admit_branch_policy(kind, source=source,
+                    target=self.runtime.repository.get_branch(target["branch_id"]),
+                    checkpoint_id=target["checkpoint_id"])
+            if kind in {"fork", "new_session", "hardcore_new"}:
                 target_branch = uuid5(NAMESPACE_URL, "unity-branch:" + operation_id).hex
-            if kind == "new_session":
+            if kind in {"new_session", "hardcore_new"}:
                 target_session = uuid5(NAMESPACE_URL, "unity-session:" + operation_id).hex
             operation = {"operation_id": operation_id, "workspace": self.runtime.workspace_name,
                          "state": "preparing", "intent": intent, "kind": kind,
                          "source_branch_id": source.branch_id, "target_branch_id": target_branch,
                          "target_session_id": target_session, "source_snapshot": snapshot, "target": target}
+            if kind == "hardcore_new":
+                operation["target"] = {"snapshot": initial_world}
+                operation["initial_python"] = initial_python
             self.store.put_operation(operation)
         checkpoint = self.restoration.checkpoint(key="unity:" + operation_id,
             label=str(request.get("label") or "Контрольная точка")[:120],
@@ -244,6 +334,7 @@ class UnitySessions:
                 self.runtime.state.poison("Unity transition still awaits acknowledgment")
             with self.runtime.state.bind(self.runtime.state.current_ticket()):
                 self._apply_python(operation)
+            self.runtime.state.poison("Unity transition still awaits acknowledgment")
         except Exception:
             if (self.restoration.journal.pending(self.runtime.workspace_name) is None
                     and self.runtime.selection.branch_id == operation["source_branch_id"]):
@@ -271,8 +362,12 @@ class UnitySessions:
         elif kind == "resume":
             self.restoration.resume_branch(branch_id, target["checkpoint_id"])
         else:
-            checkpoint = self.runtime.repository.get_event(target["branch_id"], target["checkpoint_id"])
-            snapshot = JsonDocument(checkpoint.payload.to_dict()["snapshot"])
+            if kind == "hardcore_new":
+                snapshot = JsonDocument(operation["initial_python"])
+                self.store.register_hardcore(operation["target_session_id"], self.runtime.workspace_name)
+            else:
+                checkpoint = self.runtime.repository.get_event(target["branch_id"], target["checkpoint_id"])
+                snapshot = JsonDocument(checkpoint.payload.to_dict()["snapshot"])
             try:
                 existing = self.runtime.repository.get_branch(branch_id)
             except TimelineNotFound:
@@ -286,14 +381,15 @@ class UnitySessions:
             else:
                 self.restoration.start_session(initial_snapshot=snapshot,
                     session_id=operation["target_session_id"], branch_id=branch_id)
-        if kind in {"fork", "new_session"}:
+        if kind in {"fork", "new_session", "hardcore_new"}:
             with self.runtime.state.bind(self.runtime.state.current_ticket()):
                 checkpoint = self.restoration.checkpoint(key="unity-target:" + operation["operation_id"], label="Начало ветки")
             self.store.put_checkpoint({"checkpoint_id": checkpoint.event_id, "branch_id": branch_id,
                 "sequence": checkpoint.sequence, "label": "Начало ветки", "snapshot": target["snapshot"]})
             self.store.rename(branch_id, self._name(operation["intent"].get("name") or "Ответвление"))
-            if kind == "new_session":
-                self.store.rename(operation["target_session_id"], self._name(operation["intent"].get("name") or "Новая история"))
+            if kind in {"new_session", "hardcore_new"}:
+                default_name = "Хардкор" if kind == "hardcore_new" else "Новая история"
+                self.store.rename(operation["target_session_id"], self._name(operation["intent"].get("name") or default_name))
 
     def _abort(self, operation):
         if operation["state"] == "aborted":
@@ -303,12 +399,17 @@ class UnitySessions:
         if operation["state"] == "preparing":
             with self.runtime.state.exclusive():
                 self._ingest_events(operation)
-        if "source" in operation and not operation.get("reconnect"):
+        source = self.runtime.repository.get_branch(operation["source_branch_id"])
+        if "source" in operation and not operation.get("reconnect") and not self._ended_session(source.session_id):
             self.restoration.resume_branch(operation["source_branch_id"], operation["source"]["checkpoint_id"])
+        if operation["kind"] == "hardcore_new":
+            # A failed application may already have registered its identity. Never
+            # let that reserved branch become a Sandbox branch or block a new run.
+            self.store.close_hardcore(operation["target_session_id"], self.runtime.workspace_name,
+                                      "aborted:" + operation["operation_id"])
         operation["state"] = "aborted"
         self.store.put_operation(operation)
-        with self.runtime.state.bind(self.runtime.state.current_ticket()), self.runtime.state.exclusive():
-            self.runtime.state.recovered()
+        self._settle_admission()
         return operation
 
     def _ingest_events(self, operation):
