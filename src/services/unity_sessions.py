@@ -397,37 +397,53 @@ class UnitySessions:
         if readiness["critical_pending"] or readiness["memory_state"] != "ready":
             raise StateUnavailable("Hardcore text preview needs healthy exact memory")
 
-    def desktop_hardcore_view(self, *, transcript=False, known_revision=None):
+    def desktop_chat_view(self, *, hardcore: bool, character_id="", known_revision=None):
+        """Read a selected archive without restoring it or changing active memory."""
         with self._lock:
-            active = self.runtime.repository.get_branch(self.runtime.selection.branch_id)
+            repository = self.runtime.repository
+            active = repository.get_branch(self.runtime.selection.branch_id)
             active_hardcore = self.store.hardcore_policy(active.session_id) is not None
-            if not (active_hardcore or transcript):
-                return active_hardcore, None, None
+            if not hardcore and not active_hardcore:
+                return False, None, None
+            if not hardcore:
+                for source in self.store.hardcore_source_branches(self.runtime.workspace_name, active.session_id):
+                    branch = repository.get_branch(source)
+                    if self.store.hardcore_policy(branch.session_id) is not None:
+                        continue
+                    revision = ("sandbox", branch.branch_id, branch.head_sequence, character_id)
+                    if revision == known_revision:
+                        return True, revision, None
+                    if not character_id or character_id.startswith("hc_actor_"):
+                        return True, revision, ()
+                    timeline = SessionTimeline(repository, branch.branch_id)
+                    return True, revision, timeline.messages(character_id, through=branch.head_sequence)[-100:]
+                return True, None, ()
 
             branch = active if active_hardcore else None
             if branch is None:
                 run = self.store.open_hardcore(self.runtime.workspace_name)
                 if run:
-                    branch = next((item for item in self.runtime.repository.list_branches()
+                    branch = next((item for item in repository.list_branches()
                                    if item.session_id == run and item.parent_branch_id is None), None)
             if branch is None:
                 return active_hardcore, None, ()
-
             actors = self.store.actor_memory_view(branch.session_id)
-            revision = (branch.branch_id, branch.head_sequence, tuple(actors))
+            revision = ("hardcore", branch.branch_id, branch.head_sequence, tuple(actors))
             if revision == known_revision:
                 return active_hardcore, revision, None
-            timeline = SessionTimeline(self.runtime.repository, branch.branch_id)
-            lines = []
+            timeline = SessionTimeline(repository, branch.branch_id)
+            messages = {}
             for actor, template, epoch in actors:
                 owner = HardcoreActorMemory(branch.session_id, branch.branch_id, actor, template, epoch).owner_id
                 for item in timeline.messages(owner, through=branch.head_sequence):
                     speaker = item.get("speaker")
                     if speaker not in ("Player", owner) or not item.get("content"):
                         continue
-                    lines.append((item["timeline_sequence"], item.get("time", ""),
-                                  template if speaker == owner else "Player", str(item["content"])))
-            return active_hardcore, revision, tuple(sorted(lines)[-200:])
+                    projected = dict(item)
+                    projected["speaker"] = template if speaker == owner else "Player"
+                    messages[item["timeline_event_id"]] = projected
+            ordered = sorted(messages.values(), key=lambda item: item["timeline_sequence"])
+            return active_hardcore, revision, tuple(ordered[-100:])
 
     def hardcore_readiness(self):
         branch = self.runtime.repository.get_branch(self.runtime.selection.branch_id)

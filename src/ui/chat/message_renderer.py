@@ -334,6 +334,7 @@ def insert_message(
     sample_id=None,
     context_snapshot_id=None,
     delivery_error="",
+    read_only=False,
 ):
     chat_window = getattr(gui, "chat_window", None)
     if chat_window is None:
@@ -494,10 +495,13 @@ def insert_message(
         gui._think_block_counter += 1
         _think_blocks[gui._think_block_counter - 1] = _pending_struct_panel
 
-    _ft_sample_id = sample_id
-    if role == "assistant" and not _ft_sample_id:
+    _ft_sample_id = None if read_only else sample_id
+    if not read_only and role == "assistant" and not _ft_sample_id:
         _ft_sample_id = _pop_sample_id_if_collecting(gui)
-    _show_rating_controls = role == "assistant" and _should_show_rating_controls(gui)
+    _show_rating_controls = not read_only and role == "assistant" and _should_show_rating_controls(gui)
+    if read_only:
+        message_id = context_snapshot_id = None
+        delivery_error = ""
 
     segments = (
         (structured_data.get("segments") or [])
@@ -549,6 +553,7 @@ def insert_message(
                 ),
                 parent=chat_parent,
                 show_tail=is_last,
+                read_only=read_only,
             )
             if message_id or context_snapshot_id or _ft_sample_id:
                 _connect_widget_signals(
@@ -580,6 +585,7 @@ def insert_message(
                 RateChatSample(str(sample_id), int(rating))
             ),
             parent=chat_parent,
+            read_only=read_only,
         )
         if message_id or context_snapshot_id or _ft_sample_id:
             _connect_widget_signals(

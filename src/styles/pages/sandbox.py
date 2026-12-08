@@ -673,13 +673,6 @@ QPushButton#ChatHistoryMode:checked {
     background: #61304f;
     color: #fff0fb;
 }
-QTextBrowser#ChatHardcoreTranscript {
-    background: #0c0b18;
-    color: #f0dfeb;
-    border: 1px solid #241e31;
-    border-radius: 12px;
-    font-size: 13px;
-}
 QPushButton#ChatStripGhostButton:hover {
     background-color: rgba({accent_rgb}, 0.10);
     border: 1px solid rgba({accent_rgb}, 0.28);

@@ -80,6 +80,27 @@ class UnitySessionTests(unittest.TestCase):
         return dict(snapshot=snapshot, source_kind="confirmed_menu_archive",
                     source_operation_id=operation_id, expected_source_session_id=branch.session_id)
 
+    def test_desktop_switches_history_without_switching_active_run(self):
+        sandbox = self.runtime.timeline.branch
+        self.runtime.timeline.publish(EventKind.PLAYER_MESSAGE,
+            {"content": [{"type": "text", "text": "Sandbox message"}]},
+            actor_id="Player", observers=("Kind",), key="sandbox-chat")
+        self.prepare_hardcore("history-switch")
+        run = self.finish("history-switch")
+        actor = self.service.bind_actor_memory(run["target_session_id"], run["target_branch_id"], "exact_a", "Kind")
+        self.runtime.timeline.publish(EventKind.CHARACTER_MESSAGE,
+            {"content": "Hardcore message"}, actor_id=actor.owner_id, observers=(actor.owner_id,), key="hardcore-chat")
+        selection = self.runtime.selection
+        active, revision, messages = self.service.desktop_chat_view(hardcore=False, character_id="Kind")
+        self.assertTrue(active)
+        self.assertEqual(messages[0]["content"], [{"type": "text", "text": "Sandbox message"}])
+        self.assertEqual(self.service.desktop_chat_view(hardcore=False, character_id="Kind", known_revision=revision),
+                         (True, revision, None))
+        _, _, messages = self.service.desktop_chat_view(hardcore=True)
+        self.assertEqual([item["content"] for item in messages], ["Hardcore message"])
+        self.assertEqual(self.runtime.selection, selection)
+        self.assertNotEqual(sandbox.branch_id, selection.branch_id)
+
     def test_confirmed_menu_archive_reuses_ack_without_appending_to_source(self):
         sandbox = self.runtime.timeline.branch
         self.cell.value = "Sandbox data on disk"
@@ -491,10 +512,10 @@ class UnitySessionTests(unittest.TestCase):
         self.assertEqual(self.runtime.timeline.event(message.event_id), message)
         self.service.assert_actor_memory(actor)
 
-        active, revision, transcript = self.service.desktop_hardcore_view()
+        active, revision, messages = self.service.desktop_chat_view(hardcore=True)
         self.assertTrue(active)
-        self.assertEqual(transcript[0][2:], ("Kind", "Persisted reply"))
-        self.assertEqual(self.service.desktop_hardcore_view(known_revision=revision), (True, revision, None))
+        self.assertEqual((messages[0]["speaker"], messages[0]["content"]), ("Kind", "Persisted reply"))
+        self.assertEqual(self.service.desktop_chat_view(hardcore=True, known_revision=revision), (True, revision, None))
 
         other = "hc_actor_" + "a" * 64 + "_0"
         self.runtime.timeline.publish(EventKind.CHARACTER_MESSAGE, {"content": "Wrong actor"},

@@ -37,6 +37,7 @@ from ui.widgets.chat_panel_presentation import (
     ChatStagedCleared,
 )
 from utils import _
+from ui.mvvm import immutable_payload
 
 
 class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
@@ -54,6 +55,7 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         self._capture_timer.timeout.connect(self._refresh_capture)
         self._capture_timer.start()
         self._hardcore_revision = None
+        self._history_mode_explicit = False
         self._capture_timer.timeout.connect(self._refresh_hardcore_view)
         self.track_subscription(self._bus.subscribe(
             Events.Speech.ASR_CAPTURE_CHANGED, self._on_capture_changed, weak=False,
@@ -98,6 +100,7 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
             self._refresh_hardcore_view()
             return
         if isinstance(intent, ChatModeSelected):
+            self._history_mode_explicit = True
             self._set_hardcore_view(intent.hardcore, self.state.hardcore_active)
             self._refresh_hardcore_view()
             return
@@ -138,25 +141,37 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
             speech = services().get_optional(SpeechService)
             if speech is not None:
                 speech.release_radio_capture(self._capture_session)
-        self.update_state(hardcore_selected=selected, hardcore_active=active)
+        self._hardcore_revision = None
+        self.update_state(hardcore_selected=selected, hardcore_active=active, history_messages=())
+
+    def history_setting(self, key: str, default=None):
+        return self._settings.get(key, default)
 
     def _refresh_hardcore_view(self) -> None:
         selected = self.state.hardcore_selected
+        character_id = self.state.character_id
         revision = self._hardcore_revision
 
         def worker():
             sessions = services().get_optional(UnitySessions)
             if sessions is None:
                 return False, None, ()
-            return sessions.desktop_hardcore_view(transcript=selected, known_revision=revision)
+            return sessions.desktop_chat_view(hardcore=selected, character_id=character_id, known_revision=revision)
 
         def applied(result):
-            active, new_revision, transcript = result
-            self._set_hardcore_view(self.state.hardcore_selected, active)
-            if self.state.read_only and transcript is not None:
+            active, new_revision, messages = result
+            if selected != self.state.hardcore_selected or character_id != self.state.character_id:
+                return
+            preferred = selected if self._history_mode_explicit else active
+            self._set_hardcore_view(preferred, active)
+            if preferred != selected:
+                self._refresh_hardcore_view()
+                return
+            if self.state.read_only and messages is not None:
                 self._hardcore_revision = new_revision
-                if transcript != self.state.hardcore_transcript:
-                    self.update_state(hardcore_transcript=transcript)
+                frozen = immutable_payload(messages)
+                if frozen != self.state.history_messages:
+                    self.update_state(history_messages=frozen)
 
         self.run_coalesced("desktop-hardcore-view", worker, applied)
 
@@ -175,6 +190,9 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         def applied(payload: tuple[str, tuple[str, str] | None, bool, int]) -> None:
             character_id, reason, backend_ready, active_count = payload
             warning, category = reason if reason is not None else ("", "api")
+            if character_id != self.state.character_id:
+                self._hardcore_revision = None
+                self.update_state(history_messages=())
             self.update_state(
                 character_id=character_id,
                 blocked=reason is not None,

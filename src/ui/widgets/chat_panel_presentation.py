@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from collections.abc import Callable
 from typing import Any
 
-from ui.mvvm import UiEffect, UiIntent
+from ui.mvvm import FrozenMapping, UiEffect, UiIntent
 from services.contracts import ASRCaptureState, DialogueRuntimeSnapshot
 
 
@@ -25,7 +25,7 @@ class ChatPanelState:
     capture_owned: bool = False
     hardcore_selected: bool = False
     hardcore_active: bool = False
-    hardcore_transcript: tuple[tuple[int, str, str, str], ...] = ()
+    history_messages: tuple[FrozenMapping, ...] = ()
 
     @property
     def read_only(self) -> bool:

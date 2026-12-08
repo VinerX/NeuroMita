@@ -15,7 +15,6 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSizePolicy,
-    QTextBrowser,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -23,6 +22,9 @@ from PyQt6.QtWidgets import (
 
 from localization.live import tr_set
 from ui.chat.chat_widget import ChatWidget
+from ui.chat import message_renderer
+from ui.chat.render_context import ChatRenderContext
+from ui.mvvm import mutable_payload
 from ui.chat.dialogue_presentation import format_conversation_title, format_runtime_source
 from ui.widgets.chat_panel_presentation import (
     ChatCaptureScreenRequested,
@@ -105,6 +107,7 @@ class ChatPanel(QWidget):
         return list(self._staged_images)
 
     def render(self, state: ChatPanelState) -> None:
+        previous = self._state
         self._state = state
         if self._conversation_title_label is not None:
             self._conversation_title_label.setText(
@@ -116,19 +119,26 @@ class ChatPanel(QWidget):
             self._conversation_source_label.setVisible(bool(source_label))
         read_only = state.read_only
         if self._conversation_title_label is not None:
-            self._sandbox_mode.setChecked(not read_only)
-            self._sandbox_mode.setEnabled(not state.hardcore_active)
-            self._hardcore_mode.setChecked(read_only)
+            self._sandbox_mode.setChecked(not state.hardcore_selected)
+            self._sandbox_mode.setEnabled(True)
+            self._hardcore_mode.setChecked(state.hardcore_selected)
             self._history_button.setVisible(not read_only)
             self._clear_button.setVisible(not read_only)
             self._composer.setVisible(not read_only)
             self.chat_window.setVisible(not read_only)
-            self._transcript.setVisible(read_only)
+            self._history_chat.setVisible(read_only)
             self._read_only_notice.setVisible(read_only)
             if read_only:
-                self._conversation_title_label.setText(_("Диалог в хардкоре", "Hardcore conversation"))
+                self._conversation_title_label.setText(
+                    _("Диалог в хардкоре", "Hardcore conversation") if state.hardcore_selected
+                    else _("История песочницы", "Sandbox history"))
                 self._conversation_source_label.hide()
-                self._render_hardcore_transcript(state.hardcore_transcript)
+                self._render_history_snapshot(state.history_messages, state.hardcore_selected, state.character_id)
+            elif previous.read_only:
+                self._history_chat.clear_messages()
+                self._history_context.reset_transient_state()
+                self._shown_history = None
+                self._actions.reload_history()
         self.composer_warning_label.setText(state.warning)
         self.composer_bar.setVisible(not state.blocked)
         self.composer_warning.setVisible(state.blocked)
@@ -138,17 +148,47 @@ class ChatPanel(QWidget):
         self.user_entry.setReadOnly(read_only)
         self._render_microphone(state)
 
-    def _render_hardcore_transcript(self, messages) -> None:
-        if messages == self._shown_transcript:
+    def _render_history_snapshot(self, messages, hardcore: bool, character_id: str) -> None:
+        snapshot = (hardcore, character_id, messages)
+        if snapshot == self._shown_history:
             return
-        text = "\n\n".join(f"{speaker} · {time}\n{content}" if time else f"{speaker}\n{content}"
-                            for _, time, speaker, content in messages)
-        bar = self._transcript.verticalScrollBar()
-        follow_end = bar.value() == bar.maximum()
+        chat = self._history_chat
+        bar = chat.verticalScrollBar()
+        follow_end = bar.value() >= bar.maximum() - 20
         old_position = bar.value()
-        self._transcript.setPlainText(text)
-        bar.setValue(bar.maximum() if follow_end else old_position)
-        self._shown_transcript = messages
+        changed_mode = self._shown_history is None or self._shown_history[:2] != snapshot[:2]
+        chat.setUpdatesEnabled(False)
+        try:
+            chat.clear_messages()
+            self._history_context.reset_transient_state()
+            for frozen in messages:
+                item = mutable_payload(frozen)
+                role = item.get("role", "user")
+                content = item.get("content", "")
+                speaker = item.get("speaker", "")
+                if isinstance(content, str):
+                    content = [{"type": "text", "text": content}]
+                if not isinstance(content, list):
+                    continue
+                content = [part for part in content if isinstance(part, dict) and part.get("type") != "meta"]
+                content.insert(0, {"type": "meta", "speaker": speaker})
+                if role == "assistant" and item.get("thinking") and self._view_model.history_setting("SHOW_THINK_IN_GUI", False):
+                    message_renderer.insert_message(self._history_context, "think", [
+                        {"type": "meta", "speaker": speaker},
+                        {"type": "text", "text": item["thinking"]},
+                    ], message_time=item.get("time", ""), read_only=True)
+                message_renderer.insert_message(
+                    self._history_context, role, content,
+                    message_time=item.get("time", ""), structured_data=item.get("structured_data"),
+                    character_id=character_id, ui_images=item.get("_ui_images"), read_only=True,
+                )
+            self._shown_history = snapshot
+        finally:
+            chat.setUpdatesEnabled(True)
+        if changed_mode or follow_end:
+            chat.scroll_to_bottom()
+        else:
+            bar.setValue(old_position)
 
     def _render_microphone(self, state: ChatPanelState) -> None:
         capture = state.capture
@@ -630,12 +670,18 @@ class ChatPanel(QWidget):
         self.scroll_to_bottom_anim = self.chat_window._scroll_btn._opacity_anim
         self.mita_status = MitaStatusWidget(self.chat_window)
 
-        self._transcript = QTextBrowser()
-        self._transcript.setObjectName("ChatHardcoreTranscript")
-        self._transcript.document().setDocumentMargin(12)
-        self._transcript.setOpenLinks(False)
-        self._shown_transcript = None
-        layout.addWidget(self._transcript, 1)
+        # Reuse the normal message renderer without letting live events mutate the archive.
+        self._history_chat = ChatWidget()
+        self._history_chat.setObjectName("ChatScrollArea")
+        self._history_context = ChatRenderContext(
+            settings_getter=self._view_model.history_setting,
+            character_name_getter=lambda: self._state.character_id,
+            chat_message_actions=None,
+            chat_delegate=None,
+        )
+        self._history_context.bind_chat_window(self._history_chat)
+        self._shown_history = None
+        layout.addWidget(self._history_chat, 1)
         self._read_only_notice = tr_set(QLabel(), "Только просмотр. Писать можно в игре.",
                                         "Read only. Send messages in the game.", "setText")
         self._read_only_notice.setObjectName("ChatStripSourceBadge")

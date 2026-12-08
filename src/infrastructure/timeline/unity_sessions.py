@@ -200,6 +200,23 @@ class SQLiteUnitySessions:
                                (operation_id,)).fetchone()
             return json.loads(row[0]) if row else None
 
+    def hardcore_source_branches(self, workspace, session_id):
+        """Most recent completed transitions into this run, read-only."""
+        with closing(self._factory()) as conn:
+            rows = conn.execute(
+                "SELECT document FROM timeline_unity_operations WHERE workspace=? AND pending=0 ORDER BY rowid DESC",
+                (workspace,),
+            )
+            result = []
+            for (document,) in rows:
+                operation = json.loads(document)
+                if (operation.get("state") == "complete" and operation.get("target_session_id") == session_id
+                        and operation.get("kind") in {"hardcore_new", "resume"}):
+                    source = operation.get("source_branch_id")
+                    if source and source not in result:
+                        result.append(source)
+            return tuple(result)
+
     def pending(self, workspace):
         with closing(self._factory()) as conn:
             row = conn.execute("SELECT document FROM timeline_unity_operations WHERE workspace=? AND pending=1",

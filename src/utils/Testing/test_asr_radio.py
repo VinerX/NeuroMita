@@ -207,6 +207,9 @@ class ComposerViewModel(QObject):
         self.dispatch = Mock()
         self.close = Mock()
 
+    def history_setting(self, key, default=None):
+        return default
+
 
 class ComposerPanel(ChatPanel):
     def _build_ui(self):
@@ -357,11 +360,21 @@ def test_hardcore_chat_can_read_and_refresh_but_cannot_send_or_clear(app):
     panel.show()
     panel._hardcore_mode.click()
     assert vm.dispatch.call_args.args[0] == ChatModeSelected(True)
-    panel.render(replace(vm.state, hardcore_selected=True, can_send=True, active_generation_count=1,
-                         hardcore_transcript=((1, "12:00", "Kind", "Hello from the game"),)))
+    from ui.mvvm import immutable_payload
+    from ui.chat.message_widget import MessageWidget
+
+    messages = immutable_payload((
+        {"role": "user", "speaker": "Player", "time": "12:00",
+         "content": [{"type": "text", "text": "Привет!"}]},
+        {"role": "assistant", "speaker": "Kind", "time": "12:01", "content": "Hello from the game"},
+    ))
+    panel.render(replace(vm.state, hardcore_selected=True, hardcore_active=True,
+                         can_send=True, active_generation_count=1, history_messages=messages))
     app.processEvents()
-    assert panel._transcript.isVisible() and panel._transcript.isReadOnly()
-    assert "Hello from the game" in panel._transcript.toPlainText()
+    assert panel._history_chat.isVisible() and panel.chat_window.isHidden()
+    bubbles = panel._history_chat.findChildren(MessageWidget)
+    assert [bubble.get_text() for bubble in bubbles] == ["Привет!", "Hello from the game"]
+    assert all(bubble._read_only for bubble in bubbles)
     assert panel._composer.isHidden() and panel._clear_button.isHidden()
     QTest.keyClick(panel.user_entry, Qt.Key.Key_Return)
     panel._on_send_button_clicked()
@@ -369,8 +382,16 @@ def test_hardcore_chat_can_read_and_refresh_but_cannot_send_or_clear(app):
     actions.cancel_active_generations.assert_not_called()
     panel._refresh_history()
     assert isinstance(vm.dispatch.call_args.args[0], ChatRefreshHardcore)
-    panel.render(replace(vm.state, hardcore_active=True))
-    assert not panel._sandbox_mode.isEnabled()
+    assert panel._sandbox_mode.isEnabled()
+    panel._sandbox_mode.click()
+    assert vm.dispatch.call_args.args[0] == ChatModeSelected(False)
+    panel.render(replace(vm.state, hardcore_active=True, hardcore_selected=False,
+                         history_messages=immutable_payload((
+                             {"role": "assistant", "speaker": "Kind", "content": "Sandbox only"},
+                         ))))
+    assert panel._sandbox_mode.isChecked() and not panel._hardcore_mode.isChecked()
+    assert panel._history_chat.get_last_message().get_text() == "Sandbox only"
+    assert panel._composer.isHidden()
     panel.render(replace(vm.state, can_send=True))
-    assert panel._composer.isVisible() and panel._transcript.isHidden()
+    assert panel._composer.isVisible() and panel._history_chat.isHidden()
     panel.close()

@@ -421,8 +421,9 @@ class MessageWidget(QWidget):
     def __init__(self, role="assistant", speaker_name="", content_text="", show_avatar=True, font_size=12,
                  message_time="", show_timestamp=True, max_bubble_width=600, sample_id=None, message_id=None,
                  context_snapshot_id=None, show_rating_controls=False, rating_callback=None, parent=None,
-                 show_tail=True):
+                 show_tail=True, read_only=False):
         super().__init__(parent)
+        self._read_only = bool(read_only)
         self._role = role
         self._speaker_name = speaker_name
         self._font_size = font_size
@@ -681,13 +682,13 @@ class MessageWidget(QWidget):
             QMenu::item:selected { background-color: rgba(183, 75, 125,0.20); }
         """)
 
-        if getattr(self, "_errored", False):
+        if not self._read_only and getattr(self, "_errored", False):
             retry_action = QAction(_("Отправить снова", "Send again"), self)
             retry_action.triggered.connect(lambda: self.retry_requested.emit(self._message_id or ""))
             menu.addAction(retry_action)
             menu.addSeparator()
 
-        if self._role == "user":
+        if not self._read_only and self._role == "user":
             edit_action = QAction(_("Редактировать", "Edit"), self)
             edit_action.triggered.connect(lambda: self.edit_requested.emit(self._message_id or ""))
             menu.addAction(edit_action)
@@ -695,7 +696,7 @@ class MessageWidget(QWidget):
                 regen_from_action = QAction(_("Регенерировать отсюда", "Regenerate from here"), self)
                 regen_from_action.triggered.connect(lambda: self.regenerate_from_requested.emit(self._message_id))
                 menu.addAction(regen_from_action)
-        elif self._role in ("assistant", "system"):
+        elif not self._read_only and self._role in ("assistant", "system"):
             if self._role == "assistant":
                 regen_action = QAction(_("Регенерировать", "Regenerate"), self)
                 regen_action.triggered.connect(lambda: self.regenerate_requested.emit(self._message_id or ""))
@@ -721,7 +722,7 @@ class MessageWidget(QWidget):
         copy_action.triggered.connect(lambda: self._on_copy())
         menu.addAction(copy_action)
 
-        if self._message_id:
+        if not self._read_only and self._message_id:
             menu.addSeparator()
             del_action = QAction(_("Удалить", "Delete"), self)
             del_action.triggered.connect(lambda: self.delete_requested.emit(self._message_id))
