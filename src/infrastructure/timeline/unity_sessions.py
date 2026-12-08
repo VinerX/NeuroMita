@@ -29,6 +29,14 @@ class SQLiteUnitySessions:
                     ended_event_id TEXT);
                 CREATE UNIQUE INDEX IF NOT EXISTS timeline_unity_one_open_hardcore
                     ON timeline_unity_hardcore(workspace) WHERE ended_event_id IS NULL;
+                CREATE TABLE IF NOT EXISTS timeline_unity_actor_memory (
+                    session_id TEXT NOT NULL, actor_id TEXT NOT NULL, template_id TEXT NOT NULL,
+                    epoch INTEGER NOT NULL, pending_death_id TEXT,
+                    PRIMARY KEY (session_id, actor_id));
+                CREATE TABLE IF NOT EXISTS timeline_unity_actor_deaths (
+                    session_id TEXT NOT NULL, actor_id TEXT NOT NULL, death_id TEXT NOT NULL,
+                    previous_epoch INTEGER NOT NULL, reset_event_id TEXT,
+                    PRIMARY KEY (session_id, death_id));
             """)
             conn.commit()
 
@@ -73,6 +81,79 @@ class SQLiteUnitySessions:
             conn.execute("UPDATE timeline_unity_hardcore SET ended_event_id=? WHERE session_id=?", (event_id, session_id))
             conn.commit()
             return True
+
+    @staticmethod
+    def _actor_memory(conn, session_id, actor_id):
+        row = conn.execute("SELECT template_id, epoch, pending_death_id FROM timeline_unity_actor_memory"
+                           " WHERE session_id=? AND actor_id=?", (session_id, actor_id)).fetchone()
+        return dict(zip(("template_id", "epoch", "pending_death_id"), row)) if row else None
+
+    @staticmethod
+    def _actor_death(conn, session_id, death_id):
+        row = conn.execute("SELECT actor_id, previous_epoch, reset_event_id FROM timeline_unity_actor_deaths"
+                           " WHERE session_id=? AND death_id=?", (session_id, death_id)).fetchone()
+        return dict(zip(("actor_id", "previous_epoch", "reset_event_id"), row)) if row else None
+
+    def actor_memory(self, session_id, actor_id):
+        with closing(self._factory()) as conn:
+            return self._actor_memory(conn, session_id, actor_id)
+
+    def bind_actor_memory(self, session_id, actor_id, template_id):
+        with closing(self._factory()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = self._actor_memory(conn, session_id, actor_id)
+            if existing and existing["template_id"] != template_id:
+                raise TimelineConflict("That Ironman actor already has a different character template")
+            if existing is None:
+                conn.execute("INSERT INTO timeline_unity_actor_memory VALUES (?, ?, ?, 0, NULL)",
+                             (session_id, actor_id, template_id))
+                existing = self._actor_memory(conn, session_id, actor_id)
+            conn.commit()
+            return existing
+
+    def actor_death(self, session_id, death_id):
+        with closing(self._factory()) as conn:
+            return self._actor_death(conn, session_id, death_id)
+
+    def prepare_actor_death(self, session_id, actor_id, death_id):
+        with closing(self._factory()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            prior = self._actor_death(conn, session_id, death_id)
+            if prior:
+                if prior["actor_id"] != actor_id:
+                    raise TimelineConflict("That death identity already belongs to another actor")
+                return prior
+            memory = self._actor_memory(conn, session_id, actor_id)
+            if memory is None:
+                raise TimelineConflict("No exact memory binding exists for this actor")
+            if memory["pending_death_id"] is not None:
+                raise TimelineConflict("Recover the actor's pending death before another reset")
+            conn.execute("INSERT INTO timeline_unity_actor_deaths VALUES (?, ?, ?, ?, NULL)",
+                         (session_id, actor_id, death_id, memory["epoch"]))
+            conn.execute("UPDATE timeline_unity_actor_memory SET pending_death_id=?"
+                         " WHERE session_id=? AND actor_id=?", (death_id, session_id, actor_id))
+            conn.commit()
+            return self._actor_death(conn, session_id, death_id)
+
+    def complete_actor_death(self, session_id, actor_id, death_id, reset_event_id):
+        with closing(self._factory()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            prior = self._actor_death(conn, session_id, death_id)
+            if not prior or prior["actor_id"] != actor_id:
+                raise TimelineConflict("No such death is pending for this exact actor")
+            if prior["reset_event_id"]:
+                if prior["reset_event_id"] != reset_event_id:
+                    raise TimelineConflict("That death was already acknowledged by another event")
+                return prior
+            updated = conn.execute("UPDATE timeline_unity_actor_memory SET epoch=epoch+1, pending_death_id=NULL"
+                                   " WHERE session_id=? AND actor_id=? AND epoch=? AND pending_death_id=?",
+                                   (session_id, actor_id, prior["previous_epoch"], death_id)).rowcount
+            if updated != 1:
+                raise TimelineConflict("Actor memory changed before the recorded death was acknowledged")
+            conn.execute("UPDATE timeline_unity_actor_deaths SET reset_event_id=?"
+                         " WHERE session_id=? AND death_id=?", (reset_event_id, session_id, death_id))
+            conn.commit()
+            return self._actor_death(conn, session_id, death_id)
 
     def operation(self, operation_id):
         with closing(self._factory()) as conn:

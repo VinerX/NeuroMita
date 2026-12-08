@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from contextvars import ContextVar
+from hashlib import sha256
 import re
 from threading import RLock, get_ident
 from uuid import NAMESPACE_URL, uuid5
@@ -10,6 +11,20 @@ from domain.timeline import EventKind, InvalidTimelineOperation, JsonDocument, T
 from .session_timeline import SessionTimeline
 from .unity_timeline import UnityTimelineIngress
 from core.state_barrier import StateUnavailable
+
+
+@dataclass(frozen=True, slots=True)
+class HardcoreActorMemory:
+    session_id: str
+    branch_id: str
+    actor_id: str
+    template_id: str
+    epoch: int
+
+    @property
+    def owner_id(self):
+        scope = JsonDocument({"session_id": self.session_id, "instance_id": self.actor_id}).canonical
+        return f"hc_actor_{sha256(scope.encode()).hexdigest()}_{self.epoch}"
 
 
 class UnitySessions:
@@ -86,6 +101,68 @@ class UnitySessions:
             self.runtime.state.poison("The Ironman run has ended")
         self.runtime.cancel_active_turns("The Ironman run has ended")
         return response
+
+    def _actor_memory_run(self, session_id, branch_id, *, active=True):
+        session_id = self._identity(session_id)
+        branch_id = self._identity(branch_id)
+        branch = self.runtime.repository.get_branch(branch_id)
+        policy = self.store.hardcore_policy(session_id)
+        if not policy or policy["workspace"] != self.runtime.workspace_name or branch.session_id != session_id:
+            raise InvalidTimelineOperation("No verified Ironman run for this actor")
+        if active and (policy["ended_event_id"] or self.runtime.selection.branch_id != branch_id or
+                       self.runtime.state.poisoned or self.store.pending(self.runtime.workspace_name)):
+            raise TimelineConflict("Only the active Ironman run admits actor memory")
+        return branch
+
+    @staticmethod
+    def _memory_receipt(scope_row, session_id, actor_id, death_id):
+        return {"session_id": session_id, "actor_id": actor_id, "death_id": death_id,
+                "previous_epoch": scope_row["previous_epoch"], "epoch": scope_row["previous_epoch"] + 1,
+                "reset_event_id": scope_row["reset_event_id"]}
+
+    def bind_actor_memory(self, session_id, branch_id, actor_id, template_id):
+        """Reserve an exact owner with a readonly template, never the canonical owner."""
+        actor_id, template_id = self._identity(actor_id), self._identity(template_id)
+        with self._lock, self.runtime.state.access(wait=True):
+            self._actor_memory_run(session_id, branch_id)
+            bound = self.store.bind_actor_memory(session_id, actor_id, template_id)
+            if bound["pending_death_id"]:
+                raise TimelineConflict("This actor has an unfinished memory reset")
+            return HardcoreActorMemory(session_id, branch_id, actor_id, bound["template_id"], bound["epoch"])
+
+    def assert_actor_memory(self, scope: HardcoreActorMemory):
+        """Revalidate a leased owner before recording or delivering a response."""
+        with self._lock, self.runtime.state.access(wait=True):
+            self._actor_memory_run(scope.session_id, scope.branch_id)
+            current = self.store.actor_memory(scope.session_id, scope.actor_id)
+            if not current or current["pending_death_id"] or current["epoch"] != scope.epoch or (
+                    current["template_id"] != scope.template_id):
+                raise TimelineConflict("The exact actor memory changed while this response was pending")
+
+    def reset_actor_memory(self, session_id, branch_id, actor_id, death_id):
+        """Durable once-only rotation; the old owner is never reused on restart."""
+        actor_id, death_id = self._identity(actor_id), self._identity(death_id)
+        with self._lock:
+            self._actor_memory_run(session_id, branch_id, active=False)
+            prior = self.store.actor_death(session_id, death_id)
+            if prior and prior["actor_id"] != actor_id:
+                raise TimelineConflict("That death identity already belongs to another actor")
+            if prior and prior["reset_event_id"]:
+                return self._memory_receipt(prior, session_id, actor_id, death_id)
+            with self.runtime.state.exclusive():
+                self._actor_memory_run(session_id, branch_id)
+                prepared = self.store.prepare_actor_death(session_id, actor_id, death_id)
+                bound = self.store.actor_memory(session_id, actor_id)
+                scope = HardcoreActorMemory(session_id, branch_id, actor_id,
+                                            bound["template_id"], prepared["previous_epoch"])
+                # If the server stops after reserving or appending, a repeat
+                # uses this same timeline event and advances the epoch once.
+                with self.runtime.writing() as timeline:
+                    event = timeline.publish(EventKind.CONTEXT_RESET, observers=(scope.owner_id,),
+                                             key=f"ironman-death:{death_id}")
+                committed = self.store.complete_actor_death(session_id, actor_id, death_id, event.event_id)
+            self.runtime.cancel_character(scope.owner_id)
+            return self._memory_receipt(committed, session_id, actor_id, death_id)
 
     def _admit_restoration(self):
         if self._control_owner.get() != get_ident() and self.store.pending(self.runtime.workspace_name):

@@ -10,7 +10,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from core.state_barrier import StateUnavailable
-from domain.timeline import JsonDocument, TimelineConflict, InvalidTimelineOperation
+from domain.timeline import EventKind, JsonDocument, TimelineConflict, InvalidTimelineOperation
+from services.session_timeline import SessionTimeline
 from infrastructure.timeline.sqlite import SQLiteTimelineRepository
 from infrastructure.timeline.restoration import SQLiteRestorationJournal
 from infrastructure.timeline.unity_sessions import SQLiteUnitySessions
@@ -216,6 +217,94 @@ class UnitySessionTests(unittest.TestCase):
         self.assertEqual(self.cell.value, "sandbox data")
         self.assertEqual(self.runtime.repository.get_branch(closed).head_sequence, archived_head)
         self.assertEqual(self.store.checkpoints(closed), [archive])
+
+    def test_ironman_actor_memory_rotates_exactly_one_of_two_same_template_actors(self):
+        sandbox = self.runtime.timeline.branch
+        self.runtime.timeline.publish(EventKind.SESSION_NOTE, {"content": "sandbox private"},
+                                      observers=("Kind",), key="sandbox-private")
+        with self.assertRaises(InvalidTimelineOperation):
+            self.service.bind_actor_memory(sandbox.session_id, sandbox.branch_id, "instance_a", "Kind")
+        self.prepare_hardcore("own-ironman")
+        run = self.finish("own-ironman")
+        session, branch = run["target_session_id"], run["target_branch_id"]
+        a = self.service.bind_actor_memory(session, branch, "instance_a", "Kind")
+        b = self.service.bind_actor_memory(session, branch, "instance_b", "Kind")
+        self.assertNotEqual(a.owner_id, b.owner_id)
+        self.assertNotIn("Kind", (a.owner_id, b.owner_id))
+        with self.assertRaises(TimelineConflict):
+            self.service.bind_actor_memory(session, branch, "instance_a", "Cappie")
+        with self.assertRaises(TimelineConflict):
+            self.service.reset_actor_memory(session, branch, "unknown_actor", "death-unknown")
+
+        shared = self.runtime.timeline.publish(EventKind.SESSION_NOTE, {"content": "joint fact"},
+                                               observers=(a.owner_id, b.owner_id), key="observed-shared")
+        private_a = self.runtime.timeline.publish(EventKind.SESSION_NOTE, {"content": "actor a private"},
+                                                  observers=(a.owner_id,), key="observed-private-a")
+        private_b = self.runtime.timeline.publish(EventKind.SESSION_NOTE, {"content": "actor b private"},
+                                                  observers=(b.owner_id,), key="observed-private-b")
+        old_response = self.runtime.capture(character_id=a.owner_id)
+        other_response = self.runtime.capture(character_id=b.owner_id)
+        before = self.runtime.repository.context_epoch(branch, a.owner_id)
+        receipt = self.service.reset_actor_memory(session, branch, "instance_a", "death-a")
+        self.assertEqual(receipt["previous_epoch"], 0)
+        self.assertEqual(receipt["epoch"], 1)
+        self.assertGreater(self.runtime.repository.context_epoch(branch, a.owner_id), before)
+        replacement = self.service.bind_actor_memory(session, branch, "instance_a", "Kind")
+        self.assertNotEqual(replacement.owner_id, a.owner_id)
+        self.assertEqual(self.service.bind_actor_memory(session, branch, "instance_b", "Kind"), b)
+
+        with self.assertRaises(TimelineConflict):
+            self.service.assert_actor_memory(a)
+        with self.assertRaises(TimelineConflict), self.runtime.turn_scope(old_response):
+            self.fail("A response that captured the old owner must not get to deliver or record")
+        self.service.assert_actor_memory(b)
+        with self.runtime.turn_scope(other_response):
+            self.assertTrue(self.runtime.timeline.knows(b.owner_id, shared.event_id))
+            self.assertTrue(self.runtime.timeline.knows(b.owner_id, private_b.event_id))
+            self.assertFalse(self.runtime.timeline.knows(b.owner_id, private_a.event_id))
+
+        self.assertFalse(self.runtime.timeline.knows(a.owner_id, shared.event_id))
+        self.assertFalse(self.runtime.timeline.knows(replacement.owner_id, shared.event_id))
+        self.assertFalse(self.runtime.timeline.knows(replacement.owner_id, private_a.event_id))
+        original = SessionTimeline(self.runtime.repository, sandbox.branch_id)
+        self.assertEqual([x.event.payload.to_dict()["content"] for x in original.character_view("Kind")],
+                         ["sandbox private"])
+        self.assertEqual(receipt, self.service.reset_actor_memory(session, branch, "instance_a", "death-a"))
+        with self.assertRaises(TimelineConflict):
+            self.service.reset_actor_memory(session, branch, "instance_b", "death-a")
+
+    def test_ironman_exact_actor_memory_crash_resume_and_never_switches_a_sandbox_owner(self):
+        sandbox = self.runtime.timeline.branch
+        self.prepare_hardcore("iron-start")
+        run = self.finish("iron-start")
+        session, branch = run["target_session_id"], run["target_branch_id"]
+        a = self.service.bind_actor_memory(session, branch, "exact_a", "Kind")
+        b = self.service.bind_actor_memory(session, branch, "exact_b", "Kind")
+        with patch.object(self.store, "complete_actor_death", side_effect=RuntimeError("crash after timeline write")):
+            with self.assertRaisesRegex(RuntimeError, "crash"):
+                self.service.reset_actor_memory(session, branch, "exact_a", "death-a")
+        reset_event = self.runtime.timeline.event(self.runtime.timeline.event_id("ironman-death:death-a"))
+        self.restart()
+        with self.assertRaises(TimelineConflict):
+            self.service.bind_actor_memory(session, branch, "exact_a", "Kind")
+        self.service.assert_actor_memory(b)
+        ack = self.service.reset_actor_memory(session, branch, "exact_a", "death-a")
+        self.assertEqual(ack["reset_event_id"], reset_event.event_id)
+        self.assertEqual(ack, self.service.reset_actor_memory(session, branch, "exact_a", "death-a"))
+        new_a = self.service.bind_actor_memory(session, branch, "exact_a", "Kind")
+
+        self.prepare("go-sandbox", "resume", target_branch_id=sandbox.branch_id)
+        self.finish("go-sandbox")
+        with self.assertRaises(TimelineConflict):
+            self.service.assert_actor_memory(new_a)
+        with self.assertRaises(InvalidTimelineOperation):
+            self.service.reset_actor_memory(sandbox.session_id, sandbox.branch_id, "exact_a", "forged")
+        self.assertEqual(ack, self.service.reset_actor_memory(session, branch, "exact_a", "death-a"))
+        self.prepare("go-ironman", "resume", target_branch_id=branch)
+        self.finish("go-ironman")
+        self.assertEqual(self.service.bind_actor_memory(session, branch, "exact_a", "Kind"), new_a)
+        self.assertNotEqual(a.owner_id, new_a.owner_id)
+        self.assertEqual(self.service.bind_actor_memory(session, branch, "exact_b", "Kind"), b)
 
     def test_checkpoint_suspends_admission_until_ack(self):
         self.prepare("save", legacy_save_id="default")

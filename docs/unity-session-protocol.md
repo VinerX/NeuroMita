@@ -89,3 +89,19 @@ rows. Older protocol 1 clients can still use their Sandbox operations.
   CharacterType, and does not yet expose per-actor irreversible memory loss.
 
 There is no menu exposure of this foundation yet. Tests use temporary databases.
+
+
+### Internal exact-actor ledger (not an advertised wire capability)
+
+The development backend can bind a private memory owner to an immutable
+`(session, instance, template)` on the exact active Hardcore branch. Its
+storage key derives from the run, instance, and memory epoch, never the
+template name. A death reserves `(run, instance, death)`, then appends the
+normal `CharacterContextReset` only for the old owner, and finally advances
+the recorded epoch. A repeated delivery returns the same committed receipt.
+A crash after either durable write is retried using that exact event, not a
+second reset. A reserved actor cannot start another turn until this settles.
+This receipt does not yet attest to the game dialogue, semantic memory, or RAG
+using the owner. Do not expose it, unblock revival, or add a Sandbox fallback
+until those production paths prove exact owner selection and stale-response
+rejection.
