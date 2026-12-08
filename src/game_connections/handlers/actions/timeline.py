@@ -12,8 +12,8 @@ class TimelineAction:
     async def handle(self, request, ctx):
         response = {"type": "timeline_result", "req_id": request.get("req_id"), "protocol_version": 1}
         try:
-            if request.get("command") == "hardcore_actor_bind" and ctx.client_role != "game":
-                raise InvalidTimelineOperation("Only the game connection can bind an Ironman actor")
+            if request.get("command") in {"hardcore_actor_bind", "hardcore_actor_death"} and ctx.client_role != "game":
+                raise InvalidTimelineOperation("Only the game connection can bind or reset an Ironman actor")
             response["body"] = await asyncio.to_thread(use(UnitySessions).handle, request)
             response["ok"] = True
         except Exception as exc:

@@ -313,6 +313,57 @@ class UnitySessionTests(unittest.TestCase):
         self.assertNotEqual(a.owner_id, new_a.owner_id)
         self.assertEqual(self.service.bind_actor_memory(session, branch, "exact_b", "Kind"), b)
 
+    def test_game_death_wire_acknowledges_exact_unspoken_actor_and_deduplicates_before_revive(self):
+        self.prepare_hardcore("iron-start")
+        run = self.finish("iron-start")
+        session, branch = run["target_session_id"], run["target_branch_id"]
+        preexisting = self.service.bind_actor_memory(session, branch, "other_kind", "Kind")
+        args = dict(operation_id="actor-death", session_id=session, expected_branch_id=branch,
+                    actor_id="never_spoken_kind", template_id="Kind")
+        receipt = self.call("hardcore_actor_death", **args)
+        self.assertEqual(self.call("catalog")["hardcore_actor_reset_version"], 1)
+        self.assertEqual(receipt["session_id"], session)
+        self.assertEqual(receipt["branch_id"], branch)
+        self.assertEqual(receipt["actor_id"], "never_spoken_kind")
+        self.assertEqual(receipt["template_id"], "Kind")
+        self.assertEqual(receipt["death_id"], "actor-death")
+        self.assertEqual((receipt["previous_epoch"], receipt["epoch"]), (0, 1))
+        self.service.assert_actor_memory(preexisting)
+        self.restart()
+        self.assertEqual(self.call("hardcore_actor_death", **args), receipt)
+        with self.assertRaises(TimelineConflict):
+            self.call("hardcore_actor_death", **dict(args, actor_id="other_kind"))
+        with self.assertRaises(TimelineConflict):
+            self.call("hardcore_actor_death", **dict(args, template_id="Crazy"))
+        self.assertEqual(self.service.bind_actor_memory(session, branch, "never_spoken_kind", "Kind").epoch, 1)
+        self.service.assert_actor_memory(preexisting)
+
+    def test_reconnect_after_exact_pending_death_does_not_restore_its_old_epoch(self):
+        self.prepare_hardcore("iron-start")
+        run = self.finish("iron-start")
+        session, branch = run["target_session_id"], run["target_branch_id"]
+        snapshot = self.store.checkpoints(branch)[0]["snapshot"]
+        old = self.service.bind_actor_memory(session, branch, "exact_a", "Kind")
+        args = dict(operation_id="actor-death", session_id=session, expected_branch_id=branch,
+                    actor_id="exact_a", template_id="Kind")
+        with patch.object(self.store, "complete_actor_death", side_effect=RuntimeError("crash after reset event")):
+            with self.assertRaises(RuntimeError):
+                self.call("hardcore_actor_death", **args)
+        self.restart()
+        self.call("reconnect", operation_id="reconnect-actor-death", expected_branch_id=branch,
+                  kind="resume", snapshot=snapshot)
+        self.finish("reconnect-actor-death")
+        with self.assertRaises(TimelineConflict):
+            self.service.assert_actor_memory(old)
+        receipt = self.call("hardcore_actor_death", **args)
+        self.assertEqual(receipt["epoch"], 1)
+        self.assertEqual(self.service.bind_actor_memory(session, branch, "exact_a", "Kind").epoch, 1)
+
+        self.runtime.timeline.publish(EventKind.CONTEXT_RESET, observers=("Kind",), key="unrelated-reset")
+        with self.assertRaises(InvalidTimelineOperation):
+            self.call("reconnect", operation_id="unproven", expected_branch_id=branch,
+                      kind="resume", snapshot=snapshot)
+
     def test_checkpoint_suspends_admission_until_ack(self):
         self.prepare("save", legacy_save_id="default")
         with self.assertRaises(StateUnavailable): self.runtime.capture()
@@ -474,6 +525,15 @@ class ActorIdentityWireTests(unittest.IsolatedAsyncioTestCase):
             response = wire.await_args.args[1]
             self.assertEqual(response["ok"], expected)
             self.assertEqual(response["req_id"], "binding")
+        timeline.handle.assert_called_once_with(request)
+        timeline.reset_mock()
+        request = {"req_id": "reset", "command": "hardcore_actor_death"}
+        for role, expected in (("desktop", False), ("", False), ("game", True)):
+            wire = AsyncMock()
+            context = SimpleNamespace(client_role=role, writer=object(), server=SimpleNamespace(send_json=wire))
+            with patch("game_connections.handlers.actions.timeline.use", return_value=timeline):
+                await TimelineAction().handle(request, context)
+            self.assertEqual(wire.await_args.args[1]["ok"], expected)
         timeline.handle.assert_called_once_with(request)
 
     async def test_unscoped_hardcore_task_is_rejected_before_canonical_ingress(self):

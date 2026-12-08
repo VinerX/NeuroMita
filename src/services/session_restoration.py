@@ -30,6 +30,7 @@ class SessionRestoration:
         self.transition_guard = None
         self.branch_policy_guard = None
         self.allow_origin_checkpoint = None
+        self.allows_forward_event = None
         keys = [participant.key for participant in self.participants]
         if not keys or any(not isinstance(key, str) or not key for key in keys) or len(set(keys)) != len(keys):
             raise ValueError("Snapshot participants require unique, nonempty keys")
@@ -143,7 +144,9 @@ class SessionRestoration:
             checkpoint = target.event(checkpoint_id)
             if checkpoint.kind is not EventKind.CHECKPOINT:
                 raise InvalidTimelineOperation("Resume requires a full checkpoint")
-            if any(event.kind is not EventKind.CHECKPOINT for event in target.events(after=checkpoint.sequence)):
+            if any(event.kind is not EventKind.CHECKPOINT and (
+                    self.allows_forward_event is None or not self.allows_forward_event(target, event))
+                    for event in target.events(after=checkpoint.sequence)):
                 raise InvalidTimelineOperation("Resume cannot mix an older snapshot with a later timeline")
             desired = JsonDocument(checkpoint.payload.to_dict().get("snapshot"))
             states = self._validate(desired)

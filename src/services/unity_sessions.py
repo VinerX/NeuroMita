@@ -39,6 +39,7 @@ class UnitySessions:
         self.restoration.transition_guard = self._admit_restoration
         self.restoration.branch_policy_guard = self._admit_branch_policy
         self.restoration.allow_origin_checkpoint = lambda branch: not self._ended_session(branch.session_id)
+        self.restoration.allows_forward_event = self._is_exact_actor_reset_overlay
         if store.pending(self.runtime.workspace_name):
             self.runtime.state.poison("Unity session transition requires reconciliation")
         elif self._ended_session(self.runtime.timeline.branch.session_id):
@@ -71,6 +72,21 @@ class UnitySessions:
             raise InvalidTimelineOperation("Unsupported Unity snapshot descriptor")
         UnitySessions._identity(value["snapshot_id"])
         return dict(value)
+
+    def _is_exact_actor_reset_overlay(self, timeline, event):
+        # The Unity save carries this death independently of a joint world
+        # snapshot, and its exact memory epoch is outside the canonical
+        # checkpoint participants. No other semantic event is replayed.
+        if event.kind is not EventKind.CONTEXT_RESET:
+            return False
+        session = timeline.branch.session_id
+        for actor, death, epoch, receipt_event_id in self.store.actor_death_events(session):
+            identity = HardcoreActorMemory(session, timeline.branch_id, actor, "", epoch)
+            expected_event_id = timeline.event_id(f"ironman-death:{death}")
+            if (event.event_id == expected_event_id and receipt_event_id in {None, event.event_id}
+                    and event.observers == {identity.owner_id}):
+                return True
+        return False
 
     def _ended_session(self, session_id):
         return bool((self.store.hardcore_policy(session_id) or {}).get("ended_event_id"))
@@ -152,11 +168,15 @@ class UnitySessions:
         with self.actor_memory_access(scope):
             pass
 
-    def reset_actor_memory(self, session_id, branch_id, actor_id, death_id):
+    def reset_actor_memory(self, session_id, branch_id, actor_id, death_id, template_id=None):
         """Durable once-only rotation; the old owner is never reused on restart."""
         actor_id, death_id = self._identity(actor_id), self._identity(death_id)
+        template_id = self._identity(template_id) if template_id is not None else None
         with self._lock:
             self._actor_memory_run(session_id, branch_id, active=False)
+            known = self.store.actor_memory(session_id, actor_id)
+            if known and template_id is not None and known["template_id"] != template_id:
+                raise TimelineConflict("That Ironman actor already has a different character template")
             prior = self.store.actor_death(session_id, death_id)
             if prior and prior["actor_id"] != actor_id:
                 raise TimelineConflict("That death identity already belongs to another actor")
@@ -164,6 +184,10 @@ class UnitySessions:
                 return self._memory_receipt(prior, session_id, actor_id, death_id)
             with self.runtime.state.exclusive():
                 self._actor_memory_run(session_id, branch_id)
+                if template_id is not None and known is None:
+                    # Even a character who died before their first model turn
+                    # gets a separate owner. No canonical records are reset.
+                    self.store.bind_actor_memory(session_id, actor_id, template_id)
                 prepared = self.store.prepare_actor_death(session_id, actor_id, death_id)
                 bound = self.store.actor_memory(session_id, actor_id)
                 scope = HardcoreActorMemory(session_id, branch_id, actor_id,
@@ -235,6 +259,13 @@ class UnitySessions:
             operation_id = self._identity(request.get("operation_id"))
             if command == "hardcore_end":
                 return self._end_hardcore(operation_id, request)
+            if command == "hardcore_actor_death":
+                session_id = request.get("session_id")
+                branch_id = request.get("expected_branch_id")
+                actor_id = request.get("actor_id")
+                template_id = self._identity(request.get("template_id"))
+                receipt = self.reset_actor_memory(session_id, branch_id, actor_id, operation_id, template_id)
+                return dict(receipt, branch_id=branch_id, template_id=template_id)
             operation = self.store.operation(operation_id)
             if command == "reconnect":
                 return self._reconnect(operation_id, request, operation)
@@ -281,8 +312,10 @@ class UnitySessions:
         if kind not in {"resume", "fork"}:
             raise InvalidTimelineOperation("Reconnect requires resume or fork")
         self._admit_branch_policy(kind, source=branch, target=branch, checkpoint_id=target["checkpoint_id"])
-        if kind == "resume" and any(event.kind is not EventKind.CHECKPOINT for event in
-                self.runtime.timeline.events(after=target["sequence"])):
+        timeline = self.runtime.timeline
+        if kind == "resume" and any(event.kind is not EventKind.CHECKPOINT
+                and not self._is_exact_actor_reset_overlay(timeline, event)
+                for event in timeline.events(after=target["sequence"])):
             raise InvalidTimelineOperation("The last saved world precedes later events; fork it to retain that future")
         target_branch = branch.branch_id if kind == "resume" else uuid5(NAMESPACE_URL, "unity-branch:" + operation_id).hex
         operation = {"operation_id": operation_id, "workspace": self.runtime.workspace_name, "state": "prepared",
@@ -307,7 +340,7 @@ class UnitySessions:
                        checkpoints=self.store.checkpoints(branch.branch_id))
             branches.append(row)
         return {"branches": branches, "hardcore_version": 1, "hardcore_actor_identity_version": 1,
-                "active_branch_id": self.runtime.selection.branch_id,
+                "hardcore_actor_reset_version": 1, "active_branch_id": self.runtime.selection.branch_id,
                 "pending": self.store.pending(self.runtime.workspace_name)}
 
     def _prepare(self, operation_id, request, operation):

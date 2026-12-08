@@ -115,6 +115,11 @@ class SQLiteUnitySessions:
         with closing(self._factory()) as conn:
             return self._actor_death(conn, session_id, death_id)
 
+    def actor_death_events(self, session_id):
+        with closing(self._factory()) as conn:
+            return conn.execute("SELECT actor_id, death_id, previous_epoch, reset_event_id"
+                                " FROM timeline_unity_actor_deaths WHERE session_id=?", (session_id,)).fetchall()
+
     def prepare_actor_death(self, session_id, actor_id, death_id):
         with closing(self._factory()) as conn:
             conn.execute("BEGIN IMMEDIATE")

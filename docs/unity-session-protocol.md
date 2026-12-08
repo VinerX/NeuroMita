@@ -103,15 +103,21 @@ A crash after either durable write is retried using that exact event, not a
 second reset. A reserved actor cannot start another turn until this settles.
 The game-only `hardcore_actor_bind` request checks the active branch and
 returns `session_id`, `branch_id`, `actor_id`, `template_id`, and the numeric
-`epoch`. The catalog advertises only `hardcore_actor_identity_version: 1`.
-This identity response is not a death acknowledgement or permission to send a
-model turn. The unscoped task path is closed in Hardcore; Sandbox uses its
-existing path unchanged.
+`epoch`. The paired `hardcore_actor_death` command sends the same identity
+with the saved `operation_id` as death ID, receiving its exact reset event and
+adjacent old/new epochs. These paths advertise `hardcore_actor_identity_version: 1`
+and `hardcore_actor_reset_version: 1`, not model-turn admission. A respawn only
+consumes the receipt for its own pending death. Reconnect may preserve an
+already journaled exact reset after the latest joint snapshot (or retry its
+pending receipt); other later dialogue, world, or reset events still block
+an unsafe restore. The unscoped task path stays closed in Hardcore;
+Sandbox uses its existing path unchanged.
 
 An exact owner can materialize its normal character class with shared read-only
 prompt/template/voice data and separate history, memory, working state, stat
 variables, and graph identity. Guarded resources reject the retired owner
 before access. The production conversation pipeline is not connected to this
-owner yet: do not advertise model capability, unblock revival, or add a
-Sandbox fallback until task ingestion, asynchronous TTS, RAG and delivery
-validate the same lease end-to-end.
+owner yet: do not advertise model capability or enable the Hardcore selector
+until task ingestion, asynchronous TTS, RAG and delivery validate the same
+lease end-to-end. The home revival gate verifies the storage reset receipt;
+it does not authorize any type-only model request.
