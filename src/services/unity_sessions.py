@@ -31,8 +31,9 @@ class HardcoreActorMemory:
 class UnitySessions:
     """A durable handshake around the existing Python restoration coordinator."""
 
-    def __init__(self, restoration, store):
+    def __init__(self, restoration, store, provider_health=None):
         self.restoration, self.store = restoration, store
+        self.provider_health = provider_health
         self.runtime = restoration.runtime
         self._lock = RLock()
         self._control_owner = ContextVar("unity_session_control", default=None)
@@ -244,6 +245,8 @@ class UnitySessions:
             command = request.get("command")
             if command == "catalog":
                 return self.catalog()
+            if command == "hardcore_readiness":
+                return self.hardcore_readiness()
             if command == "hardcore_actor_bind":
                 return asdict(self.bind_actor_memory(request.get("session_id"), request.get("expected_branch_id"),
                                                     request.get("actor_id"), request.get("template_id")))
@@ -327,6 +330,28 @@ class UnitySessions:
             self.runtime.state.invalidate()
             self.runtime.state.poison("Saved Unity world is being reconnected")
         return operation
+
+    def hardcore_readiness(self):
+        branch = self.runtime.repository.get_branch(self.runtime.selection.branch_id)
+        policy = self.store.hardcore_policy(branch.session_id)
+        return {
+            "contract_version": 1,
+            "capabilities": {
+                "joint_sessions": True, "actor_identity": True, "actor_memory_reset": True,
+                # The exact model route is deliberately unavailable in this build.
+                "exact_dialogue": False, "exact_rag": False, "exact_tts": False,
+            },
+            "active_session_id": branch.session_id,
+            "active_branch_id": branch.branch_id,
+            "active_mode": "hardcore" if policy else "sandbox",
+            "active_game_over": bool(policy and policy["ended_event_id"]),
+            "critical_pending": bool(self.store.pending(self.runtime.workspace_name) or
+                (policy and self.store.has_pending_actor_deaths(branch.session_id))),
+            "memory_state": "unknown",
+            "provider": self.provider_health() if self.provider_health is not None else {
+                "state": "unknown", "reason_code": "no_authoritative_evidence",
+            },
+        }
 
     def catalog(self):
         names = self.store.names()

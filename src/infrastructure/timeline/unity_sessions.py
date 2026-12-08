@@ -115,6 +115,11 @@ class SQLiteUnitySessions:
         with closing(self._factory()) as conn:
             return self._actor_death(conn, session_id, death_id)
 
+    def has_pending_actor_deaths(self, session_id):
+        with closing(self._factory()) as conn:
+            return conn.execute("SELECT 1 FROM timeline_unity_actor_memory WHERE session_id=?"
+                                " AND pending_death_id IS NOT NULL LIMIT 1", (session_id,)).fetchone() is not None
+
     def actor_death_events(self, session_id):
         with closing(self._factory()) as conn:
             return conn.execute("SELECT actor_id, death_id, previous_epoch, reset_event_id"

@@ -364,6 +364,30 @@ class UnitySessionTests(unittest.TestCase):
             self.call("reconnect", operation_id="unproven", expected_branch_id=branch,
                       kind="resume", snapshot=snapshot)
 
+    def test_readiness_contract_tracks_active_scope_and_unfinished_actor_reset(self):
+        initial = self.call("hardcore_readiness")
+        self.assertEqual(initial["active_mode"], "sandbox")
+        self.assertIs(initial["capabilities"]["exact_dialogue"], False)
+        self.assertIs(initial["capabilities"]["exact_rag"], False)
+        self.assertIs(initial["capabilities"]["exact_tts"], False)
+        self.assertEqual(initial["provider"]["state"], "unknown")
+        self.prepare_hardcore("iron-start")
+        self.assertTrue(self.call("hardcore_readiness")["critical_pending"])
+        run = self.finish("iron-start")
+        branch, session = run["target_branch_id"], run["target_session_id"]
+        self.assertFalse(self.call("hardcore_readiness")["critical_pending"])
+        self.assertEqual(self.call("hardcore_readiness")["active_session_id"], session)
+        self.service.bind_actor_memory(session, branch, "kind_a", "Kind")
+        self.store.prepare_actor_death(session, "kind_a", "death_id")
+        self.restart()
+        self.assertTrue(self.call("hardcore_readiness")["critical_pending"])
+        self.call("hardcore_actor_death", operation_id="death_id", expected_branch_id=branch,
+                  session_id=session, actor_id="kind_a", template_id="Kind")
+        recovered = self.call("hardcore_readiness")
+        self.assertFalse(recovered["critical_pending"])
+        self.assertEqual(recovered["active_branch_id"], branch)
+        self.assertEqual(recovered["active_session_id"], session)
+
     def test_checkpoint_suspends_admission_until_ack(self):
         self.prepare("save", legacy_save_id="default")
         with self.assertRaises(StateUnavailable): self.runtime.capture()

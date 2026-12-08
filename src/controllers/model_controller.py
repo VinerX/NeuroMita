@@ -1939,6 +1939,13 @@ class ModelController(GenerationService, ModelStateService):
             if request.cancellation is not None:
                 request.cancellation.raise_if_cancelled()
             use_stream_cb = stream_callback if policy.allow_streaming else None
+            health_ticket = None
+            health_probe = getattr(getattr(self.model, "request_runner", None), "main_dialogue_health_ticket", None)
+            message_source = request.player_message_source
+            if (callable(health_probe) and normalized_event_type == "chat" and visible_user_input.strip() and
+                    not image_data and getattr(message_source, "value", message_source) in {"game", "application"}):
+                # Records a real request only; never schedules a generation for health.
+                health_ticket = health_probe(preset_id, task_uid or req_id)
             with perf_span(trace_id, "llm.total", streaming=bool(policy.allow_streaming)):
                 llm_response = self.model.generate(
                     combined_messages,
@@ -1953,6 +1960,7 @@ class ModelController(GenerationService, ModelStateService):
                         "failure_context": {
                             "message_id": ConversationMessageIds.incoming(req_id) if req_id else "",
                             "character_id": char_id,
+                            "readiness_ticket": health_ticket,
                         },
                     },
                     structured_model=structured_model_cls,

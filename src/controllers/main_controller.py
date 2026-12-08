@@ -320,7 +320,8 @@ class MainController:
         from infrastructure.timeline.unity_sessions import SQLiteUnitySessions
         from services.unity_sessions import UnitySessions
         services().register(UnitySessions, UnitySessions(restoration,
-            SQLiteUnitySessions(DatabaseManager().get_connection)), replace=True)
+            SQLiteUnitySessions(DatabaseManager().get_connection),
+            provider_health=self.model_controller.model.request_runner.provider_health), replace=True)
         logger.notify("ModelController успешно инициализирован.")
 
         self.chat_controller = self._build_component(

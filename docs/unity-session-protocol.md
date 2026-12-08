@@ -121,3 +121,30 @@ owner yet: do not advertise model capability or enable the Hardcore selector
 until task ingestion, asynchronous TTS, RAG and delivery validate the same
 lease end-to-end. The home revival gate verifies the storage reset receipt;
 it does not authorize any type-only model request.
+
+
+### Backend-agnostic Hardcore readiness, version 1
+
+Use the existing game hello handshake and timeline request
+`command=hardcore_readiness` with `protocol_version=1`. Its body has
+`contract_version=1`, boolean `capabilities` (`joint_sessions`,
+`actor_identity`, `actor_memory_reset`, `exact_dialogue`, `exact_rag`,
+`exact_tts`), `active_session_id`, `active_branch_id`, `active_mode`,
+`active_game_over`, `critical_pending` and `memory_state`. The latter
+must be `ready` to play. The game transport's hello ID is not a timeline
+session ID. Entering a prepared new run does not require that future ID;
+running simulation requires both returned timeline IDs to match its committed
+local run and no critical operation left in Unity or the backend.
+
+Provider evidence uses `provider.state` (`unknown`, `ready`, `degraded`,
+`unavailable`), an opaque `revision`, `evidence`, `age_ms`, `reason_code`
+and `sustained`. Python currently watches real user-authored text turns
+using the configured default/fallback preset chain. Other presets, utility
+requests and background generations do not certify the default. It runs no
+provider request for this command. A lone timeout/rate limit is ambiguous;
+three distinct terminal failures across at least 30 seconds give sustained
+failure, and fresh verified success clears it. A model list or an auth-cache
+flag is not proof of working generation. On a replacement preset/connection
+the client no longer accepts the old proof. The Rust backend can implement the
+same fields; an unrecognized or partial backend is not eligible. Python does
+not advertise exact dialogue/RAG/voice readiness in this development build.
