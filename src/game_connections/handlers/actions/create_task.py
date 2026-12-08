@@ -417,12 +417,12 @@ class CreateTaskAction:
 
         try:
             if (ctx.client_role != "game" or not ctx.server.owns_player_input(ctx.client_id)
-                    or event_type != "answer" or request.get("sender") != "Player"
+                    or event_type not in {"answer", "react"} or request.get("sender") != "Player"
                     or request.get("participants") not in (None, [])
                     or type(data) is not dict or type(context) is not dict
                     or type(req_id) is not str or not req_id or len(req_id) > 128
                     or request.get("origin_message_id") or request.get("interim_tool_speech")):
-                raise InvalidTimelineOperation("Hardcore currently accepts only direct game player turns")
+                raise InvalidTimelineOperation("Hardcore requires an exact game-owned turn")
             scope = HardcoreActorMemory.from_wire(context.get("hardcore_actor_memory"))
             dialogue = context.get("dialogue")
             participants = dialogue.get("participants") if isinstance(dialogue, dict) else None
@@ -433,8 +433,8 @@ class CreateTaskAction:
                     or participants[0].get("character_id") != scope.template_id
                     or _has_context_images(context)):
                 raise InvalidTimelineOperation("Hardcore dialogue does not match the exact recipient")
-            message = data.get("message")
-            if type(message) is not str or not message.strip():
+            message = data.get("message", "") if event_type == "answer" else ""
+            if event_type == "answer" and (type(message) is not str or not message.strip()):
                 raise InvalidTimelineOperation("Hardcore player message is empty")
             if ctx.server._should_block_event(event_type):
                 await ctx.server._send_aborted_update(ctx.client_id, event_type, template_id, req_id=req_id)
@@ -442,16 +442,34 @@ class CreateTaskAction:
             gameplay_context = context.get("exact_gameplay_context")
             gameplay = (isinstance(gameplay_context, str) and
                         0 < len(gameplay_context.strip()) <= 131_072)
-            policy = resolve_policy(model_event_type="chat").to_dict()
+            model_event_type = "react" if event_type == "react" else "chat"
+            policy = resolve_policy(model_event_type=model_event_type, react_level=data.get("react_level"))
+            reaction_context = ""
+            if event_type == "react":
+                if not gameplay:
+                    raise InvalidTimelineOperation("Hardcore reaction requires exact gameplay context")
+                settings = use(SettingsService)
+                level_key = "REACT_L2_ENABLED" if policy.react_level == 2 else "REACT_L1_ENABLED"
+                if not bool(settings.get("REACT_ENABLED", True)) or not bool(settings.get(level_key, policy.react_level == 2)):
+                    await ctx.server._send_aborted_update(ctx.client_id, event_type, template_id,
+                        reason="React disabled by settings", req_id=req_id)
+                    return
+                lines, _, _, _ = _build_react_prompt(data, character_id=scope.template_id)
+                if not lines:
+                    raise InvalidTimelineOperation("No visible reaction events")
+                reaction_context = "\n".join(lines)
+            policy = policy.to_dict()
             policy.update(allow_streaming=False, echo_to_ui=False)
             if hardcore.direct_text_preview and not gameplay:
                 policy["allow_voiceover"] = False
             await _dispatch_task(
-                server=ctx.server, event_bus=ctx.event_bus, ctx=ctx, task_type="chat",
-                model_event_type="chat", policy_dict=policy, user_input=message,
-                system_input=gameplay_context if gameplay else "", images=[], character_id=scope.owner_id,
+                server=ctx.server, event_bus=ctx.event_bus, ctx=ctx, task_type=model_event_type,
+                model_event_type=model_event_type, policy_dict=policy, user_input=message,
+                system_input="\n".join(part for part in (gameplay_context if gameplay else "", reaction_context) if part),
+                images=[], character_id=scope.owner_id,
                 character_stats={}, sender="Player", participants=[], req_id=req_id,
-                origin_message_id=None, event_type="answer", player_message_source=PlayerMessageSource.GAME.value,
+                origin_message_id=None, event_type=event_type,
+                player_message_source=PlayerMessageSource.GAME.value if event_type == "answer" else "",
                 game_state={"hardcore_gameplay": True} if gameplay else None,
                 extra_task_data={"hardcore_gameplay": True} if gameplay else None,
                 hardcore_scope=scope, hardcore=hardcore, abort_reason="Could not start exact Hardcore dialogue",

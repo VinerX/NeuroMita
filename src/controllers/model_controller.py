@@ -1463,7 +1463,7 @@ class ModelController(GenerationService, ModelStateService):
         if request.hardcore_actor_memory is not None:
             scope = HardcoreActorMemory.from_wire(request.hardcore_actor_memory)
             if (sessions is None or request.character_id != scope.owner_id
-                    or request.event_type != "chat" or str(request.sender).casefold() != "player"
+                    or request.event_type not in {"chat", "react"} or str(request.sender).casefold() != "player"
                     or request.image_data):
                 raise InvalidTimelineOperation("Unsupported exact actor model request")
             dialogue = parse_dialogue_turn_context(request.dialogue)
@@ -2040,6 +2040,9 @@ class ModelController(GenerationService, ModelStateService):
                 provider_error = getattr(self.model, "last_error", None)
                 if error_details is None and provider_error is not None and hasattr(provider_error, "to_payload"):
                     error_details = provider_error.to_payload()
+                if exact:
+                    error_details = dict(error_details) if isinstance(error_details, dict) else {}
+                    error_details["hardcore_provider_failure"] = True
                 if provider_error is None:
                     self.event_bus.emit(Events.Model.ON_FAILED_RESPONSE, {
                         "error": error_message,
@@ -2568,7 +2571,7 @@ class ModelController(GenerationService, ModelStateService):
             segments = []
             for segment in structured.segments:
                 text = _hardcore_speech_text(segment.text)
-                if text or (gameplay and segment.intents):
+                if text or (gameplay and (segment.intents or segment.emotions or segment.animations or segment.idle_animations)):
                     segments.append(segment.model_copy(update={"text": text, "target": None}) if gameplay
                                     else type(segment)(text=text))
             structured = StructuredResponse(segments=segments)

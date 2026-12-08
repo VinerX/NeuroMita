@@ -926,7 +926,14 @@ class ChatController(ChatService, GenerationActivityService):
             )
             if structured_game_master_result and not str(response_text or "").strip():
                 response_text = ""
-            if not response_text and not structured_game_master_result:
+            exact_nonverbal_result = (
+                exact_scope is not None and (game_state or {}).get("hardcore_gameplay") is True
+                and control_plane_trusted and isinstance(structured_data, dict)
+                and any(isinstance(segment, dict) and any(segment.get(key) for key in
+                    ("intents", "emotions", "animations", "idle_animations"))
+                    for segment in (structured_data.get("segments") or []))
+            )
+            if not response_text and not structured_game_master_result and not exact_nonverbal_result:
                 generation_error = str(getattr(result, "error", "") or "Empty response")
                 error_details = getattr(result, "error_details", None)
                 if task_uid:
@@ -950,7 +957,7 @@ class ChatController(ChatService, GenerationActivityService):
                     self.event_bus.emit(Events.Model.ON_FAILED_RESPONSE, failed_event)
                 return None
 
-            task_response_text = " " if structured_game_master_result and not response_text else response_text
+            task_response_text = " " if (structured_game_master_result or exact_nonverbal_result) and not response_text else response_text
             exact_gameplay = exact_scope is not None and (game_state or {}).get("hardcore_gameplay") is True
             task_structured_data = structured_data if exact_scope is None or exact_gameplay else None
             if exact_scope is not None and not exact_gameplay:

@@ -29,10 +29,15 @@ def hardcore_task_body(task, scope, *, expired=False):
                     ]
             if visible:
                 visible["response_protocol_version"] = RESPONSE_PROTOCOL_VERSION
+    if not expired and source["status"] == TaskStatus.FAILED_ON_GENERATION.value:
+        result = source.get("result")
+        details = result.get("error_details") if isinstance(result, dict) else None
+        if isinstance(details, dict) and details.get("hardcore_provider_failure") is True:
+            visible["hardcore_provider_failure"] = True
     status = TaskStatus.CANCELLED.value if expired else source["status"]
     return {
-        "uid": str(task.uid), "status": status, "type": "chat",
-        "data": {"character": scope.template_id, "event_type": "answer", "req_id": data.get("req_id"),
+        "uid": str(task.uid), "status": status, "type": "react" if data.get("event_type") == "react" else "chat",
+        "data": {"character": scope.template_id, "event_type": data.get("event_type", "answer"), "req_id": data.get("req_id"),
                  "hardcore_actor_memory": scope.to_wire()},
         "created_at": source["created_at"], "updated_at": source["updated_at"],
         "revision": source["revision"] + int(expired), "result": visible,

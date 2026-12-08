@@ -19,7 +19,7 @@ from infrastructure.timeline.restoration import SQLiteRestorationJournal
 from infrastructure.timeline.sqlite import SQLiteTimelineRepository
 from infrastructure.timeline.unity_sessions import SQLiteUnitySessions
 from managers.task_manager import TaskManager, TaskStatus
-from services.contracts import TaskService
+from services.contracts import SettingsService, TaskService
 from services.session_restoration import SessionRestoration
 from services.timeline_runtime import SessionTimelineRuntime
 from services.unity_sessions import HardcoreActorMemory, UnitySessions
@@ -191,6 +191,38 @@ class HardcoreDialogueWireTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["segments"], [segment])
         self.assertEqual(result["voiceover_path"], "owned.ogg")
         self.assertNotIn("memory_add", result)
+
+    async def test_exact_reaction_uses_normal_policy_and_private_owner(self):
+        settings = Mock(spec=SettingsService)
+        settings.get.side_effect = lambda key, default=None: True
+        registration = services().register_owned(SettingsService, settings, replace=True)
+        self.addCleanup(registration.close)
+        actor = await self.bind("kind-a")
+        for level in (1, 2):
+            request = self.turn_request(actor, f"react-{level}")
+            request["type"] = "react"
+            request["context"]["exact_gameplay_context"] = "Private actor context"
+            request["data"] = {"react_level": level, "reason_content": "A loud noise",
+                               "observers": ["Kind"]}
+            update = await self.request(request)
+            self.assertEqual(update["status"], "PENDING", update)
+            self.assertEqual(update["body"]["data"]["event_type"], "react")
+            task = self.tasks.get_task(update["uid"])
+            self.assertEqual(task.data["character"], actor.owner_id)
+            self.assertEqual(task.data["policy"]["react_level"], level)
+            self.assertEqual(task.data["policy"]["allow_voiceover"], level == 2)
+            event = self.server.event_bus.emit.call_args.args[1]
+            self.assertEqual(event["event_type"], "react")
+            self.assertIn("A loud noise", event["system_input"])
+            self.assertEqual(event["participants"], [])
+
+    async def test_provider_failure_wire_does_not_expose_details(self):
+        actor = await self.bind("kind-a")
+        uid = await self.start_turn(actor, "provider-failure")
+        failed = self.tasks.update_task_status(uid, TaskStatus.FAILED_ON_GENERATION,
+            {"error_details": {"hardcore_provider_failure": True, "message": "private secret"}})
+        self.assertTrue(await self.server.send_task_update("game-main", failed))
+        self.assertEqual(self.game.packets[-1]["body"]["result"], {"hardcore_provider_failure": True})
 
     async def test_bad_stamp_foreign_game_and_canonical_turn_never_generate(self):
         a = await self.bind("kind-a")
