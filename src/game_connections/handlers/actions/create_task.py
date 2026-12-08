@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 from core.events import Events
 from core.services import services, use
 from services.unity_timeline import UnityTimelineIngress, unity_event_visible_to
+from services.unity_sessions import UnitySessions
 from services.contracts import CharacterRegistry, GameLinkService, PlayerMessageSource, SettingsService, TaskService
 from domain.dialogue_identity import DialogueActorKind
 from domain.conversation_message_ids import ConversationMessageIds
@@ -399,6 +400,14 @@ class CreateTaskAction:
         data = request.get("data", {}) or {}
         context = request.get("context", {}) or {}
         req_id = request.get("req_id", None)
+        hardcore = services().get_optional(UnitySessions)
+        if hardcore is not None and hardcore.active_requires_exact_actor_memory():
+            # The identity RPC is not production turn admission. A canonical
+            # task would already mutate history or Unity observations before
+            # generation, even if its delivered response is rejected later.
+            await server._send_aborted_update(ctx.client_id, event_type, character_id,
+                reason="Exact Hardcore dialogue is not available", req_id=req_id)
+            return
         desktop_turn = ctx.client_role == "desktop"
         if desktop_turn and (event_type != "answer" or character_id != "Kind"):
             await server._send_aborted_update(ctx.client_id, event_type, character_id,

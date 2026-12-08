@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
@@ -88,6 +88,7 @@ class CharacterScopedService:
         )
         self._scopes: dict[str, CharacterScope] = {}
         self._operation_locks: dict[str, threading.RLock] = {}
+        self._scope_guards = {}
         self._default_scope: CharacterScope | None = None
 
         character_id = str(default_character_id or "").strip()
@@ -167,10 +168,16 @@ class CharacterScopedService:
         finally:
             self._active_scope.reset(token)
 
+    def register_scope_guard(self, character_id, guard_factory) -> None:
+        key = self._normalize_id(character_id)
+        with self._scope_lock:
+            self._scope_guards[key] = guard_factory
+
     @contextmanager
     def operation(self, scope: CharacterScope) -> Iterator[None]:
         lock = self._operation_lock_for(scope.character_id)
-        with state_access(), lock:
+        guard = self._scope_guards.get(scope.character_id, nullcontext)
+        with guard(), state_access(), lock:
             with self.activate(scope):
                 yield
 

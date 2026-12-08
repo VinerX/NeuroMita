@@ -672,6 +672,25 @@ class MemoryManager(CharacterScopedService):
             logging.warning("Failed to retire obsolete lore seeds: %s", format_exception(exc), exc_info=True)
         return removed
 
+    def copy_authored_seed_lore(self, template_id: str) -> None:
+        """Copy only explicitly authored seeds to an already separate owner."""
+        if not template_id or self.storage_key == template_id:
+            raise ValueError("An exact memory owner must differ from its template")
+        columns = self._mem_cols()
+        selected = ["content", "priority"]
+        if "entities" in columns:
+            selected.append("entities")
+        if "lore_age_days" in columns:
+            selected.append("lore_age_days")
+        with self.db.connection() as conn:
+            rows = conn.execute(f"SELECT {', '.join(selected)} FROM memories WHERE character_id=?"
+                                " AND is_deleted=0 AND type='seed_lore' ORDER BY eternal_id",
+                                (template_id,)).fetchall()
+        for row in rows:
+            values = dict(zip(selected, row))
+            self.seed_rag_memory(values["content"], priority=values["priority"],
+                                 entities=values.get("entities"), lore_age_days=values.get("lore_age_days"))
+
     def seed_rag_memory(self, content, priority="normal", entities=None, lore_age_days=None) -> Optional[int]:
         """Create a RAG-only memory: indexed and retrievable by search, but never
         part of the always-on ``<active_memory>`` block.

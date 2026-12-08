@@ -7,6 +7,8 @@ import threading
 from typing import Dict, List, Any, Optional
 import json
 from copy import deepcopy
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from DSL.path_resolver import LocalPathResolver
 from DSL.post_dsl_engine import PostDslInterpreter
@@ -25,6 +27,21 @@ from managers.memory_manager import is_island
 from schemas.structured_response import StructuredResponse
 
 from main_logger import logger
+
+_actor_construction = ContextVar("exact_hardcore_actor_construction", default=None)
+
+
+@contextmanager
+def exact_actor_construction(template_id: str, owner_id: str):
+    """Split read-only authored identity from mutable identity at construction."""
+    if not re.fullmatch(r"hc_actor_[0-9a-f]{64}_[0-9]+", owner_id):
+        raise ValueError("Invalid exact Hardcore owner")
+    token = _actor_construction.set((template_id, owner_id))
+    try:
+        yield
+    finally:
+        _actor_construction.reset(token)
+
 
 RED_COLOR = "\033[91m"
 RESET_COLOR = "\033[0m"
@@ -98,9 +115,13 @@ class Character:
         ):
         self.event_bus = get_event_bus()
 
-        self.char_id = char_id
+        self._template_id = char_id
+        exact = _actor_construction.get()
+        if exact and exact[0] != char_id:
+            raise ValueError("An exact actor cannot use another character template")
+        self.char_id = exact[1] if exact else char_id
         self.display_name = str(display_name or char_id)
-        self.storage_name = str(storage_name or char_id)
+        self.storage_name = self.char_id if exact else str(storage_name or char_id)
 
         self.silero_command = silero_command
         self.silero_turn_off_video = silero_turn_off_video
@@ -251,16 +272,20 @@ class Character:
             self.memory_system.load_memories()
             self._runtime_loaded = True
 
+    @property
+    def template_id(self) -> str:
+        return getattr(self, "_template_id", self.char_id)
+
     def load_config(self):
         from managers.character_config_manager import CharacterConfigManager
 
         try:
             cm = CharacterConfigManager(
-                character_id=self.char_id,
+                character_id=self.template_id,
                 base_data_path=self.base_data_path,
                 logger=logger,
             )
-            cfg = cm.load_or_create()
+            cfg = cm.load() if self.template_id != self.char_id else cm.load_or_create()
 
             self.custom_params = list(cfg.custom_params or [])
 
@@ -328,10 +353,10 @@ class Character:
         self._dirty_vars.clear()
 
     def _get_prompt_set_setting_key(self) -> str:
-        return f"PROMPT_SET_{self.char_id}"
+        return f"PROMPT_SET_{self.template_id}"
     
     def _character_prompts_root(self) -> str:
-        return os.path.join(self.prompts_root, self.char_id)
+        return os.path.join(self.prompts_root, self.template_id)
 
     def _discover_prompt_set_names(self) -> List[str]:
         root = self._character_prompts_root()
@@ -1365,7 +1390,7 @@ class Character:
                 "Boredom": self.get_variable("boredom", "N/A"),
                 "Stress": self.get_variable("stress", "N/A"),
             }
-            if self.char_id == "Crazy":
+            if self.template_id == "Crazy":
                 vars_to_display["Secret Exposed"] = self.get_variable(
                     "secretExposed", "N/A"
                 )
@@ -1458,7 +1483,7 @@ class Character:
         Не содержит тяжёлых ссылок/менеджеров и безопасен для передачи по EventBus.
         """
         return {
-            "character_id": str(getattr(self, "char_id", "") or ""),
+            "character_id": self.template_id,
             "display_name": self.display_name,
             "is_cartridge": bool(getattr(self, "is_cartridge", False)),
             "silero_command": str(getattr(self, "silero_command", "") or ""),

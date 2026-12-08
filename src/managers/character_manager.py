@@ -17,7 +17,7 @@ from characters import (
     ShortHairMita,
     SleepyMita,
 )
-from characters.character import Character
+from characters.character import Character, exact_actor_construction
 from characters.novel import TwoDMita
 from main_logger import logger
 from managers.character_resource_manager import (
@@ -70,6 +70,7 @@ class CharacterManager:
             for definition in _CHARACTER_DEFINITIONS
         }
         self.characters: Dict[str, Character] = {}
+        self._exact_actors: Dict[str, Character] = {}
         self.current_character: Optional[Character] = None
         self.current_character_to_change = str(initial_character_id or "")
         self.resources = resources or get_character_resource_manager()
@@ -115,6 +116,25 @@ class CharacterManager:
             f"loaded={list(self.characters)}"
         )
         return character
+
+    def get_exact_actor(self, scope, sessions) -> Character:
+        """Only verified scopes may resolve the mutable actor runtime."""
+        with sessions.actor_memory_access(scope), self._lock:
+            character = self._exact_actors.get(scope.owner_id)
+            if character is None:
+                definition = self._definitions.get(scope.template_id)
+                if definition is None or scope.template_id not in {d.character_id for d in _CHARACTER_DEFINITIONS}:
+                    raise ValueError("This actor has no supported authored template")
+                with exact_actor_construction(scope.template_id, scope.owner_id):
+                    character = definition.factory()
+                if character.char_id != scope.owner_id or character.template_id != scope.template_id:
+                    raise ValueError("Character factory did not honor the exact actor scope")
+                self.resources.register_exact_actor_guard(scope.owner_id, lambda: sessions.actor_memory_access(scope))
+                character.bind_resource_manager(self.resources)
+                character.memory_system.copy_authored_seed_lore(scope.template_id)
+                self._exact_actors[scope.owner_id] = character
+            character.ensure_runtime_loaded()
+            return character
 
     def get_all_characters(self) -> List[str]:
         override = getattr(self, "_snapshot_roster", None)

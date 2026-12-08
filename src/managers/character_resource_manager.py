@@ -51,6 +51,12 @@ class CharacterResourceManager:
             raise ValueError("character_id is required")
         return key
 
+    def register_exact_actor_guard(self, owner_id, guard_factory) -> None:
+        for service in (self.history_manager, self.memory_manager, self.reminder_manager,
+                        self.working_state_manager, self.skill_session_manager,
+                        self.action_receipt_ledger, self.skill_catalog_registry):
+            service.register_scope_guard(owner_id, guard_factory)
+
     def register_character(
         self,
         character_id: str,

@@ -227,6 +227,13 @@ class UnitySessionTests(unittest.TestCase):
         self.prepare_hardcore("own-ironman")
         run = self.finish("own-ironman")
         session, branch = run["target_session_id"], run["target_branch_id"]
+        self.assertEqual(self.call("catalog")["hardcore_actor_identity_version"], 1)
+        expected = {"session_id": session, "expected_branch_id": branch, "template_id": "Kind"}
+        first = self.call("hardcore_actor_bind", **expected, actor_id="instance_a")
+        second = self.call("hardcore_actor_bind", **expected, actor_id="instance_b")
+        self.assertEqual(first, {"session_id": session, "branch_id": branch, "template_id": "Kind",
+                                 "actor_id": "instance_a", "epoch": 0})
+        self.assertEqual(second["actor_id"], "instance_b")
         a = self.service.bind_actor_memory(session, branch, "instance_a", "Kind")
         b = self.service.bind_actor_memory(session, branch, "instance_b", "Kind")
         self.assertNotEqual(a.owner_id, b.owner_id)
@@ -446,6 +453,47 @@ class UnitySessionTests(unittest.TestCase):
         self.prepare("events", runtime_events={"A": ["Player opened the door."]})
         self.finish("events")
         self.assertEqual(sum(event.kind.value == "UnityEvent" for event in source.events()), 1)
+
+
+
+
+class ActorIdentityWireTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_game_role_can_enter_binding_handler(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock
+        from game_connections.handlers.actions.timeline import TimelineAction
+
+        timeline = Mock()
+        timeline.handle.return_value = {"actor_id": "Kind_exact_a", "epoch": 0}
+        request = {"req_id": "binding", "command": "hardcore_actor_bind"}
+        for role, expected in (("desktop", False), ("", False), ("game", True)):
+            wire = AsyncMock()
+            context = SimpleNamespace(client_role=role, writer=object(), server=SimpleNamespace(send_json=wire))
+            with patch("game_connections.handlers.actions.timeline.use", return_value=timeline):
+                await TimelineAction().handle(request, context)
+            response = wire.await_args.args[1]
+            self.assertEqual(response["ok"], expected)
+            self.assertEqual(response["req_id"], "binding")
+        timeline.handle.assert_called_once_with(request)
+
+    async def test_unscoped_hardcore_task_is_rejected_before_canonical_ingress(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock
+        from game_connections.handlers.actions.create_task import CreateTaskAction
+
+        sessions = Mock()
+        sessions.active_requires_exact_actor_memory.return_value = True
+        server = SimpleNamespace(_send_aborted_update=AsyncMock())
+        context = SimpleNamespace(client_id="game-connection", client_role="game", server=server, event_bus=Mock())
+        with (patch("game_connections.handlers.actions.create_task.services") as registry,
+              patch("game_connections.handlers.actions.create_task.use",
+                    side_effect=AssertionError("Canonical ingress was reached"))):
+            registry.return_value.get_optional.return_value = sessions
+            await CreateTaskAction().handle({"character": "Kind", "req_id": "unscoped"}, context)
+        server._send_aborted_update.assert_awaited_once_with("game-connection", "answer", "Kind",
+            reason="Exact Hardcore dialogue is not available", req_id="unscoped")
+        context.event_bus.emit.assert_not_called()
+
 
 
 if __name__ == "__main__": unittest.main()

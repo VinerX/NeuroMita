@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from contextlib import contextmanager
 from contextvars import ContextVar
 from hashlib import sha256
 import re
@@ -74,6 +75,9 @@ class UnitySessions:
     def _ended_session(self, session_id):
         return bool((self.store.hardcore_policy(session_id) or {}).get("ended_event_id"))
 
+    def active_requires_exact_actor_memory(self):
+        return self.store.hardcore_policy(self.runtime.timeline.branch.session_id) is not None
+
     def _settle_admission(self):
         with self.runtime.state.bind(self.runtime.state.current_ticket()), self.runtime.state.exclusive():
             if self._ended_session(self.runtime.timeline.branch.session_id):
@@ -130,14 +134,23 @@ class UnitySessions:
                 raise TimelineConflict("This actor has an unfinished memory reset")
             return HardcoreActorMemory(session_id, branch_id, actor_id, bound["template_id"], bound["epoch"])
 
-    def assert_actor_memory(self, scope: HardcoreActorMemory):
-        """Revalidate a leased owner before recording or delivering a response."""
-        with self._lock, self.runtime.state.access(wait=True):
+    @contextmanager
+    def actor_memory_access(self, scope: HardcoreActorMemory):
+        """Short read/write lease: no scoped mutation can race a committed reset."""
+        # Do not acquire the service guard under StateBarrier: resets acquire the
+        # service guard first and wait for short accesses to drain.
+        with self.runtime.state.access(wait=True):
             self._actor_memory_run(scope.session_id, scope.branch_id)
             current = self.store.actor_memory(scope.session_id, scope.actor_id)
             if not current or current["pending_death_id"] or current["epoch"] != scope.epoch or (
                     current["template_id"] != scope.template_id):
                 raise TimelineConflict("The exact actor memory changed while this response was pending")
+            yield
+
+    def assert_actor_memory(self, scope: HardcoreActorMemory):
+        """Revalidate a leased owner before recording or delivering a response."""
+        with self.actor_memory_access(scope):
+            pass
 
     def reset_actor_memory(self, session_id, branch_id, actor_id, death_id):
         """Durable once-only rotation; the old owner is never reused on restart."""
@@ -160,7 +173,8 @@ class UnitySessions:
                 with self.runtime.writing() as timeline:
                     event = timeline.publish(EventKind.CONTEXT_RESET, observers=(scope.owner_id,),
                                              key=f"ironman-death:{death_id}")
-                committed = self.store.complete_actor_death(session_id, actor_id, death_id, event.event_id)
+                committed = self.store.complete_actor_death(session_id, actor_id, death_id, event.event_id,
+                                                            scope.owner_id)
             self.runtime.cancel_character(scope.owner_id)
             return self._memory_receipt(committed, session_id, actor_id, death_id)
 
@@ -206,6 +220,9 @@ class UnitySessions:
             command = request.get("command")
             if command == "catalog":
                 return self.catalog()
+            if command == "hardcore_actor_bind":
+                return asdict(self.bind_actor_memory(request.get("session_id"), request.get("expected_branch_id"),
+                                                    request.get("actor_id"), request.get("template_id")))
             if command == "rename":
                 if self.store.pending(self.runtime.workspace_name):
                     raise TimelineConflict("Finish the pending transition first")
@@ -289,7 +306,8 @@ class UnitySessions:
                        game_over=self._ended_session(branch.session_id),
                        checkpoints=self.store.checkpoints(branch.branch_id))
             branches.append(row)
-        return {"branches": branches, "hardcore_version": 1, "active_branch_id": self.runtime.selection.branch_id,
+        return {"branches": branches, "hardcore_version": 1, "hardcore_actor_identity_version": 1,
+                "active_branch_id": self.runtime.selection.branch_id,
                 "pending": self.store.pending(self.runtime.workspace_name)}
 
     def _prepare(self, operation_id, request, operation):

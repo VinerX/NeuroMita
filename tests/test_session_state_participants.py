@@ -9,13 +9,13 @@ import tempfile
 from types import SimpleNamespace
 from threading import Event, RLock, Thread
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from core.services import services
 from core.state_barrier import StateBarrier, StateUnavailable, bind_state_job, state_job, state_operation
-from domain.timeline import JsonDocument, new_id
+from domain.timeline import JsonDocument, TimelineConflict, new_id
 from domain.timeline.restoration import PendingRestore
 from infrastructure.timeline.character_state import SQLiteCharacterState
 from infrastructure.timeline.restoration import SQLiteRestorationJournal
@@ -100,6 +100,100 @@ class StateParticipantTests(unittest.TestCase):
         self.assertEqual([x["content"] for x in self.store.capture().to_dict()["characters"]["A"]["memories"]],
                          ["Authored canon for A"])
         self.assertNotEqual(self.runtime.selection.branch_id, old)
+
+    def test_hardcore_exact_characters_keep_template_but_isolate_personal_runtime_resources(self):
+        from infrastructure.timeline.unity_sessions import SQLiteUnitySessions
+        from managers.character_manager import CharacterManager
+        from managers.rag.graph.graph_store import GraphStore
+        from services.contracts import SettingsService
+        from services.unity_sessions import UnitySessions
+
+        root = Path(self.temp.name)
+        for template in ("Crazy", "Kind"):
+            (root / "Prompts" / template / "Default").mkdir(parents=True)
+        self.environment_prompt = patch.dict(os.environ, {"NEUROMITA_PROMPTS_DIR": str(root / "Prompts")})
+        self.environment_prompt.start()
+        self.addCleanup(self.environment_prompt.stop)
+        previous_settings = services().get_optional(SettingsService)
+        settings = Mock(spec=SettingsService)
+        settings.get.side_effect = lambda _, default=None: default
+        services().register(SettingsService, settings, replace=True)
+        def restore_settings():
+            services().unregister(SettingsService)
+            if previous_settings is not None:
+                services().register(SettingsService, previous_settings)
+        self.addCleanup(restore_settings)
+
+        self.manager.get_all_characters = lambda: ["A", "B", "Kind"]
+        self.resources.register_character("Kind", "Kind Mita")
+        self.resources.memory_for("Kind").rag = None
+        self.resources.memory_for("Kind").seed_rag_memory("Authored canon", lore_age_days=7)
+        sandbox_fact = self.resources.memory_for("Kind").add_memory("Only Sandbox knows this")
+        sandbox = self.runtime.timeline.branch
+        sessions = UnitySessions(self.coordinator, SQLiteUnitySessions(self.database.get_connection))
+        def prepare(identity, kind, **kwargs):
+            source = {"snapshot_id": "world_" + identity, "sha256": "a" * 64, "version": 1, "scene": "KindHouse"}
+            return sessions.handle(dict(protocol_version=1, command="prepare", kind=kind, operation_id=identity,
+                                        snapshot=source, expected_branch_id=self.runtime.selection.branch_id, **kwargs))
+        def commit(identity):
+            response = sessions.handle(dict(protocol_version=1, command="commit", operation_id=identity))
+            sessions.handle(dict(protocol_version=1, command="ack", operation_id=identity))
+            return response
+        prepare("hardcore", "hardcore_new", initial_world={"snapshot_id": "pristine", "sha256": "b" * 64,
+                                                            "version": 1, "scene": "KindHouse"})
+        run = commit("hardcore")
+        session, branch = run["target_session_id"], run["target_branch_id"]
+        manager = CharacterManager(initial_character_id="Crazy", resources=self.resources)
+        a = sessions.bind_actor_memory(session, branch, "kind_a", "Kind")
+        b = sessions.bind_actor_memory(session, branch, "kind_b", "Kind")
+        left = manager.get_exact_actor(a, sessions)
+        right = manager.get_exact_actor(b, sessions)
+        self.assertIsNot(left, right)
+        self.assertEqual(left.char_id, a.owner_id)
+        self.assertEqual(right.char_id, b.owner_id)
+        self.assertEqual(left.to_voice_profile()["character_id"], "Kind")
+        self.assertEqual(left.base_data_path, str(root / "Prompts" / "Kind" / "Default"))
+        self.assertIsNone(manager.get_character(left.char_id), "An unverified lookup cannot expose an exact owner")
+
+        left.memory_system.add_memory("Only A knows this")
+        right_number = right.memory_system.add_memory("Only B knows this")
+        left.set_variable("personal", "A")
+        left.flush_variables()
+        left.working_state.update({"focus": "A upcoming plan", "open_loops": []})
+        left_graph = GraphStore(self.database, a.owner_id)
+        right_graph = GraphStore(self.database, b.owner_id)
+        left_graph.upsert_entity("Left personal fact", "person")
+        right_graph.upsert_entity("Right personal fact", "person")
+        old_memory_service = left.memory_system
+        ack = sessions.reset_actor_memory(session, branch, "kind_a", "death_a")
+        self.assertEqual(ack["epoch"], 1)
+        with self.assertRaises(TimelineConflict):
+            old_memory_service.add_memory("Old delayed mutated after death")
+        with self.assertRaises(TimelineConflict):
+            manager.get_exact_actor(a, sessions)
+        clean = sessions.bind_actor_memory(session, branch, "kind_a", "Kind")
+        after = manager.get_exact_actor(clean, sessions)
+        self.assertIsNot(after, left)
+        self.assertIsNone(after.get_variable("personal"))
+        self.assertEqual(after.working_state.snapshot(), {})
+        self.assertEqual(right.memory_system.get_memory_content(right_number), "Only B knows this")
+        with closing(self.database.get_connection()) as connection:
+            retired = connection.execute("SELECT content,is_deleted FROM memories WHERE character_id=? ORDER BY eternal_id",
+                                         (a.owner_id,)).fetchall()
+            self.assertEqual(retired, [("Authored canon", 0), ("Only A knows this", 1)])
+            rows = connection.execute("SELECT content,type,lore_age_days FROM memories WHERE character_id=? AND is_deleted=0",
+                                      (clean.owner_id,)).fetchall()
+            self.assertEqual(rows, [("Authored canon", "seed_lore", 7)])
+            names = connection.execute("SELECT name FROM graph_entities WHERE character_id=?",
+                                       (clean.owner_id,)).fetchall()
+            self.assertEqual(names, [])
+            self.assertEqual(connection.execute("SELECT name FROM graph_entities WHERE character_id=?",
+                                                (b.owner_id,)).fetchall(), [("right personal fact",)])
+        prepare("sandbox", "resume", target_branch_id=sandbox.branch_id)
+        commit("sandbox")
+        self.assertEqual(self.resources.memory_for("Kind").get_memory_content(sandbox_fact), "Only Sandbox knows this")
+        with self.assertRaises(TimelineConflict):
+            after.memory_system.add_memory("Ironman owner cannot leak into Sandbox")
 
     def test_dirty_variables_memory_working_state_and_reminders_restore_together(self):
         self.resources.history_for("A").update_variables_batch({"mood": 1, "removed": "old"})

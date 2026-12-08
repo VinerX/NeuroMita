@@ -91,7 +91,7 @@ rows. Older protocol 1 clients can still use their Sandbox operations.
 There is no menu exposure of this foundation yet. Tests use temporary databases.
 
 
-### Internal exact-actor ledger (not an advertised wire capability)
+### Exact-actor identity foundation (not model-turn admission)
 
 The development backend can bind a private memory owner to an immutable
 `(session, instance, template)` on the exact active Hardcore branch. Its
@@ -101,7 +101,17 @@ normal `CharacterContextReset` only for the old owner, and finally advances
 the recorded epoch. A repeated delivery returns the same committed receipt.
 A crash after either durable write is retried using that exact event, not a
 second reset. A reserved actor cannot start another turn until this settles.
-This receipt does not yet attest to the game dialogue, semantic memory, or RAG
-using the owner. Do not expose it, unblock revival, or add a Sandbox fallback
-until those production paths prove exact owner selection and stale-response
-rejection.
+The game-only `hardcore_actor_bind` request checks the active branch and
+returns `session_id`, `branch_id`, `actor_id`, `template_id`, and the numeric
+`epoch`. The catalog advertises only `hardcore_actor_identity_version: 1`.
+This identity response is not a death acknowledgement or permission to send a
+model turn. The unscoped task path is closed in Hardcore; Sandbox uses its
+existing path unchanged.
+
+An exact owner can materialize its normal character class with shared read-only
+prompt/template/voice data and separate history, memory, working state, stat
+variables, and graph identity. Guarded resources reject the retired owner
+before access. The production conversation pipeline is not connected to this
+owner yet: do not advertise model capability, unblock revival, or add a
+Sandbox fallback until task ingestion, asynchronous TTS, RAG and delivery
+validate the same lease end-to-end.

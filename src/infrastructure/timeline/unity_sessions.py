@@ -135,7 +135,7 @@ class SQLiteUnitySessions:
             conn.commit()
             return self._actor_death(conn, session_id, death_id)
 
-    def complete_actor_death(self, session_id, actor_id, death_id, reset_event_id):
+    def complete_actor_death(self, session_id, actor_id, death_id, reset_event_id, retired_owner):
         with closing(self._factory()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             prior = self._actor_death(conn, session_id, death_id)
@@ -150,6 +150,11 @@ class SQLiteUnitySessions:
                                    (session_id, actor_id, prior["previous_epoch"], death_id)).rowcount
             if updated != 1:
                 raise TimelineConflict("Actor memory changed before the recorded death was acknowledged")
+            # The normal memory index and the Unity ledger use the same local
+            # database. Mark only acquired rows of the proved generation.
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").fetchone():
+                conn.execute("UPDATE memories SET is_deleted=1 WHERE character_id=?"
+                             " AND is_deleted=0 AND type IS NOT 'seed_lore'", (retired_owner,))
             conn.execute("UPDATE timeline_unity_actor_deaths SET reset_event_id=?"
                          " WHERE session_id=? AND death_id=?", (reset_event_id, session_id, death_id))
             conn.commit()
