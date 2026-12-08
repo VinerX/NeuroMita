@@ -476,6 +476,28 @@ class UnitySessionTests(unittest.TestCase):
             self.call("reconnect", operation_id="unproven", expected_branch_id=branch,
                       kind="resume", snapshot=snapshot)
 
+    def test_direct_preview_only_reports_exact_text_and_still_requires_real_provider_evidence(self):
+        normal = self.call("hardcore_readiness")
+        self.assertIs(normal["capabilities"]["exact_single_owner_text_preview"], False)
+        self.assertEqual(normal["memory_state"], "unknown")
+        self.service.direct_text_preview = True
+        preview = self.call("hardcore_readiness")
+        self.assertIs(preview["capabilities"]["exact_single_owner_text_preview"], True)
+        for capability in ("exact_dialogue", "exact_rag", "exact_tts"):
+            self.assertIs(preview["capabilities"][capability], False)
+        self.assertEqual(preview["memory_state"], "ready")
+        with self.assertRaises(StateUnavailable):
+            self.prepare_hardcore("without-provider-proof")
+        self.service.provider_health = lambda: {"state": "ready", "evidence": "configured_turn", "revision": "local"}
+        self.prepare_hardcore("with-provider-proof")
+        pending = self.call("hardcore_readiness")
+        self.assertEqual(pending["memory_state"], "unknown")
+        self.assertTrue(pending["critical_pending"])
+        run = self.finish("with-provider-proof")
+        now = self.call("hardcore_readiness")
+        self.assertEqual(now["active_session_id"], run["target_session_id"])
+        self.assertEqual(now["memory_state"], "ready")
+
     def test_readiness_contract_tracks_active_scope_and_unfinished_actor_reset(self):
         initial = self.call("hardcore_readiness")
         self.assertEqual(initial["active_mode"], "sandbox")

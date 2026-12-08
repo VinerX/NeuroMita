@@ -443,6 +443,8 @@ class CreateTaskAction:
             # first route. Only the player's line and the owner's stored context do.
             policy = resolve_policy(model_event_type="chat").to_dict()
             policy.update(allow_streaming=False, echo_to_ui=False)
+            if hardcore.direct_text_preview is True:
+                policy["allow_voiceover"] = False
             await _dispatch_task(
                 server=ctx.server, event_bus=ctx.event_bus, ctx=ctx, task_type="chat",
                 model_event_type="chat", policy_dict=policy, user_input=message,

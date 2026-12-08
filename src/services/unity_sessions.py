@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from hashlib import sha256
 import re
+import sqlite3
 from threading import RLock, get_ident
 from uuid import NAMESPACE_URL, uuid5
 
@@ -45,9 +46,10 @@ class HardcoreActorMemory:
 class UnitySessions:
     """A durable handshake around the existing Python restoration coordinator."""
 
-    def __init__(self, restoration, store, provider_health=None):
+    def __init__(self, restoration, store, provider_health=None, *, direct_text_preview=False):
         self.restoration, self.store = restoration, store
         self.provider_health = provider_health
+        self.direct_text_preview = direct_text_preview is True
         self.runtime = restoration.runtime
         self._lock = RLock()
         self._control_owner = ContextVar("unity_session_control", default=None)
@@ -355,6 +357,26 @@ class UnitySessions:
             self.runtime.state.poison("Saved Unity world is being reconnected")
         return operation
 
+    def _direct_preview_memory_ready(self, branch):
+        if not self.direct_text_preview:
+            return False
+        try:
+            with self.runtime.state.access():
+                return (self.runtime.selection.branch_id == branch.branch_id and
+                        self.store.exact_actor_storage_ready(branch.session_id))
+        except (StateUnavailable, sqlite3.Error):
+            return False
+
+    def _require_direct_preview_ready(self):
+        if not self.direct_text_preview:
+            return
+        readiness = self.hardcore_readiness()
+        provider = readiness["provider"]
+        if (readiness["critical_pending"] or readiness["memory_state"] != "ready" or
+                not isinstance(provider, dict) or provider.get("state") != "ready" or
+                provider.get("evidence") != "configured_turn" or not provider.get("revision")):
+            raise StateUnavailable("Hardcore text preview needs healthy exact memory and a verified configured turn")
+
     def hardcore_readiness(self):
         branch = self.runtime.repository.get_branch(self.runtime.selection.branch_id)
         policy = self.store.hardcore_policy(branch.session_id)
@@ -364,6 +386,7 @@ class UnitySessions:
                 "joint_sessions": True, "actor_identity": True, "actor_memory_reset": True,
                 # A scoped player speech slice does not establish full, game-verified capabilities.
                 "exact_dialogue": False, "exact_rag": False, "exact_tts": False,
+                "exact_single_owner_text_preview": self.direct_text_preview,
             },
             "active_session_id": branch.session_id,
             "active_branch_id": branch.branch_id,
@@ -371,7 +394,7 @@ class UnitySessions:
             "active_game_over": bool(policy and policy["ended_event_id"]),
             "critical_pending": bool(self.store.pending(self.runtime.workspace_name) or
                 (policy and self.store.has_pending_actor_deaths(branch.session_id))),
-            "memory_state": "unknown",
+            "memory_state": "ready" if self._direct_preview_memory_ready(branch) else "unknown",
             "provider": self.provider_health() if self.provider_health is not None else {
                 "state": "unknown", "reason_code": "no_authoritative_evidence",
             },
@@ -439,6 +462,7 @@ class UnitySessions:
             initial_python = None
             initial_world = None
             if kind == "hardcore_new":
+                self._require_direct_preview_ready()
                 if self.store.open_hardcore(self.runtime.workspace_name):
                     raise InvalidTimelineOperation("There is already an open Ironman run")
                 if request.get("target_branch_id") or request.get("checkpoint_id"):
@@ -487,6 +511,8 @@ class UnitySessions:
                 if kind == "resume":
                     target_branch = selected
                     target_session = self.runtime.repository.get_branch(selected).session_id
+                    if self.store.hardcore_policy(target_session):
+                        self._require_direct_preview_ready()
             if kind in {"fork", "resume"} and target is not None:
                 self._admit_branch_policy(kind, source=source,
                     target=self.runtime.repository.get_branch(target["branch_id"]),

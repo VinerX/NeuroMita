@@ -157,6 +157,15 @@ class HardcoreDialogueWireTests(unittest.IsolatedAsyncioTestCase):
                 "task_uid": task_uid, "receipts": [{"field": "intents", "status": "executed"}]}})
             self.assertEqual(response, {"type": "error", "error": "Action receipt is unavailable"})
 
+    async def test_direct_preview_disables_voice_without_admitting_group_or_legacy_turns(self):
+        self.sessions.direct_text_preview = True
+        actor = await self.bind("kind-a")
+        task = self.tasks.get_task(await self.start_turn(actor, "text-only"))
+        self.assertIs(task.data["policy"]["allow_voiceover"], False)
+        grouped = self.turn_request(actor, "no-groups")
+        grouped["participants"] = ["kind-b"]
+        self.assertEqual((await self.request(grouped))["status"], "ABORTED")
+
     async def test_bad_stamp_foreign_game_and_canonical_turn_never_generate(self):
         a = await self.bind("kind-a")
         self.server.active_connections["desktop"] = CaptureWriter()

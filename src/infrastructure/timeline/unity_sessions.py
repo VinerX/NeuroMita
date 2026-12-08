@@ -94,6 +94,17 @@ class SQLiteUnitySessions:
                            " WHERE session_id=? AND death_id=?", (session_id, death_id)).fetchone()
         return dict(zip(("actor_id", "previous_epoch", "reset_event_id"), row)) if row else None
 
+    def exact_actor_storage_ready(self, session_id):
+        if not session_id:
+            return False
+        # Query the real ownership/receipt tables without touching any actor data.
+        with closing(self._factory()) as conn:
+            conn.execute("SELECT 1 FROM timeline_unity_actor_memory WHERE session_id=? LIMIT 1",
+                         (session_id,)).fetchone()
+            conn.execute("SELECT 1 FROM timeline_unity_actor_deaths WHERE session_id=? LIMIT 1",
+                         (session_id,)).fetchone()
+        return True
+
     def actor_memory(self, session_id, actor_id):
         with closing(self._factory()) as conn:
             return self._actor_memory(conn, session_id, actor_id)
