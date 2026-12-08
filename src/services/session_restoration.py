@@ -29,6 +29,7 @@ class SessionRestoration:
         self.journal = journal
         self.transition_guard = None
         self.branch_policy_guard = None
+        self.allow_origin_checkpoint = None
         keys = [participant.key for participant in self.participants]
         if not keys or any(not isinstance(key, str) or not key for key in keys) or len(set(keys)) != len(keys):
             raise ValueError("Snapshot participants require unique, nonempty keys")
@@ -215,7 +216,10 @@ class SessionRestoration:
                 if target.branch.head_sequence == 0:
                     self._initialize_world(target, desired)
                 operation_id = new_id()
-                source.checkpoint(before.to_dict(), key=f"restore-origin:{operation_id}", label="Before restore")
+                # The rollback journal below owns its isolated recovery
+                # snapshot even if a finished source may no longer be appended.
+                if self.allow_origin_checkpoint is None or self.allow_origin_checkpoint(source.branch):
+                    source.checkpoint(before.to_dict(), key=f"restore-origin:{operation_id}", label="Before restore")
                 pending = PendingRestore(operation_id, self.runtime.workspace_name, source.branch_id,
                                          target.branch_id, before, desired)
                 try:

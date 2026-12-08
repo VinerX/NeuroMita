@@ -22,6 +22,7 @@ class UnitySessions:
         self._control_owner = ContextVar("unity_session_control", default=None)
         self.restoration.transition_guard = self._admit_restoration
         self.restoration.branch_policy_guard = self._admit_branch_policy
+        self.restoration.allow_origin_checkpoint = lambda branch: not self._ended_session(branch.session_id)
         if store.pending(self.runtime.workspace_name):
             self.runtime.state.poison("Unity session transition requires reconciliation")
         elif self._ended_session(self.runtime.timeline.branch.session_id):
@@ -235,6 +236,7 @@ class UnitySessions:
             if source_ended and not (kind == "hardcore_new" or
                 kind == "resume" and request.get("target_branch_id") and request["target_branch_id"] != source.branch_id):
                 raise InvalidTimelineOperation("The ended Ironman run cannot be played again")
+            terminal_archive = self._terminal_archive(source.branch_id, snapshot) if source_ended else None
             initial_python = None
             initial_world = None
             if kind == "hardcore_new":
@@ -296,18 +298,28 @@ class UnitySessions:
                          "state": "preparing", "intent": intent, "kind": kind,
                          "source_branch_id": source.branch_id, "target_branch_id": target_branch,
                          "target_session_id": target_session, "source_snapshot": snapshot, "target": target}
+            if terminal_archive is not None:
+                operation["terminal_archive"] = terminal_archive
             if kind == "hardcore_new":
                 operation["target"] = {"snapshot": initial_world}
                 operation["initial_python"] = initial_python
             self.store.put_operation(operation)
-        checkpoint = self.restoration.checkpoint(key="unity:" + operation_id,
-            label=str(request.get("label") or "Контрольная точка")[:120],
-            suspend_reason="Unity session operation awaits confirmation",
-            expected_branch_id=operation["source_branch_id"], before_capture=lambda: self._ingest_events(operation))
-        source = {"checkpoint_id": checkpoint.event_id, "branch_id": checkpoint.branch_id,
-                  "sequence": checkpoint.sequence, "label": checkpoint.payload.to_dict()["label"],
-                  "snapshot": operation["source_snapshot"]}
-        self.store.put_checkpoint(source)
+        source = operation.get("terminal_archive")
+        if source is not None:
+            # Keep the finished branch completely immutable, including on a retry.
+            archived_branch = self.runtime.repository.get_branch(operation["source_branch_id"])
+            if not self._ended_session(archived_branch.session_id) or source != self._terminal_archive(
+                    archived_branch.branch_id, operation["source_snapshot"]):
+                raise TimelineConflict("The finished Ironman archive changed")
+        else:
+            checkpoint = self.restoration.checkpoint(key="unity:" + operation_id,
+                label=str(request.get("label") or "Контрольная точка")[:120],
+                suspend_reason="Unity session operation awaits confirmation",
+                expected_branch_id=operation["source_branch_id"], before_capture=lambda: self._ingest_events(operation))
+            source = {"checkpoint_id": checkpoint.event_id, "branch_id": checkpoint.branch_id,
+                      "sequence": checkpoint.sequence, "label": checkpoint.payload.to_dict()["label"],
+                      "snapshot": operation["source_snapshot"]}
+            self.store.put_checkpoint(source)
         operation["source"] = source
         if operation["target"] is None or (operation["kind"] == "fork" and not request.get("checkpoint_id")):
             operation["target"] = source
@@ -320,6 +332,12 @@ class UnitySessions:
             if legacy == "default" and branch.session_id not in self.store.names():
                 self.store.rename(branch.session_id, "Песочница")
         return operation
+
+    def _terminal_archive(self, branch_id, snapshot):
+        checkpoints = self.store.checkpoints(branch_id)
+        if not checkpoints or checkpoints[0]["snapshot"] != snapshot:
+            raise TimelineConflict("Only the exact latest archive can identify a finished Ironman run")
+        return checkpoints[0]
 
     def _commit(self, operation):
         if operation["state"] in {"committed", "complete"}:

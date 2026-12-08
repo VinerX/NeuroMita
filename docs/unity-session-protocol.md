@@ -81,7 +81,10 @@ rows. Older protocol 1 clients can still use their Sandbox operations.
   Hardcore run; retransmission returns the original receipt without changing a
   later run. It persists a terminal marker, invalidates the current state ticket,
   and closes gameplay admission, including after process restart. A mode
-  transition is still allowed to leave the terminal run.
+  transition is still allowed to leave the terminal run. It must reference
+  the exact previous archive descriptor; it may not append a new checkpoint
+  or events to the finished branch. The separate pristine world includes
+  its new operation identity even if authored defaults are otherwise identical.
 - This is not a trusted client anti-cheat protocol. It does not erase memory by
   CharacterType, and does not yet expose per-actor irreversible memory loss.
 

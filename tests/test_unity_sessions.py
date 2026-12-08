@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+from hashlib import sha256
 from pathlib import Path
 import sqlite3
 import sys
@@ -54,7 +55,8 @@ class UnitySessionTests(unittest.TestCase):
             return self.service.handle(dict(protocol_version=1, command=command, **values))
 
     def prepare(self, identity, kind="checkpoint", **values):
-        snapshot = dict(snapshot_id="world_" + identity, sha256="a" * 64, version=1, scene="CappieHouse")
+        snapshot = values.pop("snapshot", dict(
+            snapshot_id="world_" + identity, sha256="a" * 64, version=1, scene="CappieHouse"))
         return self.call("prepare", operation_id=identity, kind=kind, snapshot=snapshot,
                          expected_branch_id=self.runtime.selection.branch_id, **values)
 
@@ -63,9 +65,11 @@ class UnitySessionTests(unittest.TestCase):
         self.call("ack", operation_id=identity)
         return operation
 
-    def prepare_hardcore(self, identity):
-        return self.prepare(identity, "hardcore_new", initial_world={
-            "snapshot_id": "initial_" + identity, "sha256": "b" * 64, "version": 1, "scene": "CappieHouse",
+    def prepare_hardcore(self, identity, **values):
+        return self.prepare(identity, "hardcore_new", **values, initial_world={
+            "snapshot_id": "initial_" + identity,
+            "sha256": sha256(("pristine:" + identity).encode()).hexdigest(),
+            "version": 1, "scene": "CappieHouse",
         })
 
     def test_ironman_initializes_from_pristine_state_and_preserves_sandbox_across_roundtrip(self):
@@ -171,18 +175,47 @@ class UnitySessionTests(unittest.TestCase):
             self.runtime.capture()
         with self.assertRaises(InvalidTimelineOperation):
             self.prepare("resave-dead")
-        self.prepare("iron-exit", "resume", target_branch_id=original)
+        archive = self.store.checkpoints(hardcore)[0]
+        archived_head = self.runtime.timeline.branch.head_sequence
+        with self.assertRaises(TimelineConflict):
+            self.prepare("made-up-dead-source", "resume", target_branch_id=original)
+        self.prepare("iron-exit", "resume", target_branch_id=original, snapshot=archive["snapshot"])
+        self.assertEqual(self.store.pending("desktop")["terminal_archive"], archive)
+        self.assertEqual(self.runtime.timeline.branch.head_sequence, archived_head)
         self.call("abort", operation_id="iron-exit")
         with self.assertRaises(StateUnavailable):
             self.runtime.capture()
-        self.prepare_hardcore("iron-second")
+        self.prepare_hardcore("iron-second", snapshot=archive["snapshot"])
         new_run = self.finish("iron-second")
+        self.assertEqual(self.runtime.repository.get_branch(hardcore).head_sequence, archived_head)
+        self.assertEqual(self.store.checkpoints(hardcore)[0], archive)
         self.assertNotEqual(new_run["target_session_id"], old_session)
         self.assertEqual(self.cell.value, "pristine")
         self.runtime.capture()
         with self.assertRaises(InvalidTimelineOperation):
             self.prepare("reload-ended", "resume", target_branch_id=hardcore)
         self.assertEqual(end("death-one"), receipt, "Delayed resend must not affect the new game")
+
+    def test_closed_ironman_can_switch_to_sandbox_without_copying_any_closed_state(self):
+        sandbox = self.runtime.selection.branch_id
+        self.cell.value = "sandbox data"
+        self.prepare_hardcore("iron-start")
+        run = self.finish("iron-start")
+        closed = run["target_branch_id"]
+        self.cell.value = "private ironman data"
+        self.call("hardcore_end", operation_id="death-one", expected_branch_id=closed,
+                  session_id=run["target_session_id"])
+        archive = self.store.checkpoints(closed)[0]
+        archived_head = self.runtime.repository.get_branch(closed).head_sequence
+
+        self.prepare("back-to-sandbox", "resume", target_branch_id=sandbox, snapshot=archive["snapshot"])
+        self.restart()
+        self.finish("back-to-sandbox")
+
+        self.assertEqual(self.runtime.selection.branch_id, sandbox)
+        self.assertEqual(self.cell.value, "sandbox data")
+        self.assertEqual(self.runtime.repository.get_branch(closed).head_sequence, archived_head)
+        self.assertEqual(self.store.checkpoints(closed), [archive])
 
     def test_checkpoint_suspends_admission_until_ack(self):
         self.prepare("save", legacy_save_id="default")
