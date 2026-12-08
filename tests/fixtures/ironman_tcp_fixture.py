@@ -266,7 +266,7 @@ def run_backend(root: Path, state: Path, token: str) -> None:
                 port = self.server.server.sockets[0].getsockname()[1]
                 metadata = {
                     "event": "ready", "fixture": FIXTURE, "host": "127.0.0.1", "port": port,
-                    "pid": os.getpid(), "token": self.token, "fixture_token": self.token, "nonce": self.token,
+                    "pid": os.getpid(), "parent_pid": os.getppid(), "token": self.token, "fixture_token": self.token, "nonce": self.token,
                 }
                 write_atomic(self.root / "fixture-ready.json", metadata)
                 print(json.dumps(metadata), flush=True)
