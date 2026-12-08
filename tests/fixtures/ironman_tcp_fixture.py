@@ -147,7 +147,8 @@ def run_backend(root: Path, state: Path, token: str) -> None:
             if isinstance(request, dict) and request.get("action") not in {"hello", "get_settings", "timeline"}:
                 writer = self._writer_for(client_id)
                 if writer is not None:
-                    await self.send_error(writer, "The fixture supports only hello, settings and the timeline")
+                    await self.send_json(writer, {"type": "error", "code": "ironman_fixture_unsupported",
+                                                  "error": "The fixture supports only hello, settings and the timeline"})
                 return
             marker = self.current_request.set(request if isinstance(request, dict) else {})
             try:

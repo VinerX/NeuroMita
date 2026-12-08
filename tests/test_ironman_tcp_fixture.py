@@ -114,6 +114,17 @@ class IronmanTcpFixtureTests(unittest.TestCase):
         self.assertTrue(self.timeline(client, reader, "hardcore_readiness")["fixture_only"])
         self.assertEqual(self.control("inspect")["mode"], "sandbox")
 
+    def test_only_unsupported_fixture_action_gets_expected_diagnostic_code(self):
+        client, reader, _ = self.connect()
+        refused = self.packet(client, reader, action="create_task")
+        self.assertEqual(refused["type"], "error")
+        self.assertEqual(refused["code"], "ironman_fixture_unsupported")
+        conflict = self.packet(client, reader, action="timeline", req_id="bad-receipt", command="ack",
+                               operation_id="missing-operation", protocol_version=1)
+        self.assertEqual(conflict["type"], "timeline_result")
+        self.assertFalse(conflict["ok"])
+        self.assertNotEqual(conflict.get("code"), "ironman_fixture_unsupported")
+
     def test_dropped_ack_is_committed_and_marker_recovers_on_mode_round_trip(self):
         self.control("seed_marker", value="only stored by Python")
         client, reader, _ = self.connect()
