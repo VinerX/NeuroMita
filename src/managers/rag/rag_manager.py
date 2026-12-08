@@ -512,6 +512,10 @@ class RAGManager:
         from managers.rag.pipeline.debug_logger import RagDebugLogger
 
         cfg = RAGConfig.from_settings(limit=limit, threshold=threshold)
+        exact_owner = self.character_id.startswith("hc_actor_")
+        if exact_owner:
+            # Do not keep retired memory in the unscoped diagnostics log.
+            cfg.detailed_logs = False
 
         # Apply per-call overrides (from tool or direct API).
         # Maps settings key → RAGConfig field name.
@@ -697,7 +701,7 @@ class RAGManager:
                     logger.debug(
                         f"[RAG][graph_min] bumped {len(extra)} graph triple(s) into top "
                         f"(had {graph_in_top}/{graph_min} required): "
-                        + ", ".join(f'"{c.content}"' for c in extra)
+                        + ("" if exact_owner else ", ".join(f'"{c.content}"' for c in extra))
                     )
                 else:
                     logger.debug(
@@ -714,7 +718,10 @@ class RAGManager:
             RagDebugLogger(rag=self, cfg=cfg).log_final_output(cands_out)
 
         if cands_out:
-            self._track_access_async(cands_out)
+            # Background popularity writes do not carry the actor's exact
+            # generation lease. Read exact RAG but do not enqueue stale writes.
+            if not exact_owner:
+                self._track_access_async(cands_out)
 
         # convert to old output format
         out: list[dict] = []

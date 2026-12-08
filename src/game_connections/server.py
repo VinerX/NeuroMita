@@ -6,6 +6,10 @@ import threading
 import time
 import os
 from concurrent.futures import Future
+from contextlib import contextmanager, nullcontext
+from core.state_barrier import StateUnavailable
+from domain.timeline import TimelineConflict, InvalidTimelineOperation
+from game_connections.hardcore_dialogue_wire import hardcore_task_body
 from itertools import count
 from typing import Optional, Dict, Any, Set, Callable
 from main_logger import logger
@@ -386,17 +390,69 @@ class ChatServerNew:
         writer = self._writer_for(client_id)
         if writer is None:
             return False
+        if "hardcore_actor_memory" in task.data:
+            return await self._send_hardcore_task_update(client_id, writer, task)
         body = task.to_dict()
         message ={"type": "task_update", "uid": task.uid, "status": body.get("status", task.status.value), "body": body}
         return await self.send_json(writer, message)
 
-    async def send_json(self, writer: asyncio.StreamWriter, data: Dict[str, Any]) -> bool:
+    async def _send_hardcore_task_update(self, client_id, writer, task):
+        from core.services import services
+        from services.hardcore_task_lease import task_actor_memory
+        from services.unity_sessions import UnitySessions
+
+        if task.data.get("client_id") != client_id or not self.owns_player_input(client_id):
+            return False
         try:
-            json_str = json.dumps(data)
-            writer.write(json_str.encode('utf-8'))
-            writer.write(b'\n')
+            scope = task_actor_memory(task)
+            sessions = services().get_optional(UnitySessions)
+            if scope is None or sessions is None:
+                return False
+        except (StateUnavailable, InvalidTimelineOperation):
+            return False
+
+        @contextmanager
+        def exact_write():
+            with sessions.actor_memory_access(scope, wait=False):
+                if not self.owns_player_input(client_id) or self._writer_for(client_id) is not writer:
+                    raise StateUnavailable("The game connection changed")
+                yield
+
+        def update(*, expired=False):
+            body = hardcore_task_body(task, scope, expired=expired)
+            return {"type": "task_update", "uid": task.uid, "status": body["status"], "body": body}
+
+        try:
+            return await self.send_json(writer, update(), guard=exact_write)
+        except StateUnavailable:
+            # Transition owners can briefly hold the barrier while serving an
+            # unrelated actor. Wait off the transport loop, then recheck on send.
+            try:
+                await asyncio.to_thread(sessions.assert_actor_memory, scope)
+                return await self.send_json(writer, update(), guard=exact_write)
+            except StateUnavailable:
+                return False
+            except (TimelineConflict, InvalidTimelineOperation):
+                pass
+        except (TimelineConflict, InvalidTimelineOperation):
+            pass
+        if self.owns_player_input(client_id) and self._writer_for(client_id) is writer:
+            # Only a data-free cancellation is allowed after this actor retires.
+            await self.send_json(writer, update(expired=True))
+        return False
+
+    async def send_json(self, writer: asyncio.StreamWriter, data: Dict[str, Any], *, guard=None) -> bool:
+        try:
+            payload = json.dumps(data).encode("utf-8")
+            with guard() if guard is not None else nullcontext():
+                writer.write(payload)
+                writer.write(b"\n")
             await writer.drain()
             return True
+        except (StateUnavailable, TimelineConflict, InvalidTimelineOperation):
+            if guard is not None:
+                raise
+            return False
         except Exception as e:
             logger.error(f"Ошибка отправки JSON: {format_exception(e)}")
             return False

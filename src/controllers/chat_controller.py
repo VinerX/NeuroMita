@@ -6,6 +6,7 @@ import base64
 import threading
 import uuid
 import datetime
+from dataclasses import replace
 from typing import Any
 
 from main_logger import logger
@@ -41,6 +42,8 @@ from services.llm_stream import LLMStreamEvent, LLMStreamEventType
 from services.dialogue_runtime_state import get_dialogue_runtime_state_service
 from services.stream_presentation import TextDeltaCoalescer
 from services.conversation_timeline import ConversationTimeline
+from services.unity_sessions import HardcoreActorMemory, UnitySessions
+from domain.timeline.errors import InvalidTimelineOperation
 from domain.timeline.models import TimelineTurn
 from core.services import services
 from schemas.structured_response import RESPONSE_PROTOCOL_VERSION
@@ -537,6 +540,7 @@ class ChatController(ChatService, GenerationActivityService):
         timeline_event_id: str | None = None,
         timeline_initiate: bool = False,
         timeline_turn: TimelineTurn | None = None,
+        hardcore_actor_memory: dict | None = None,
     ):
         """Полный путь одного запроса. Выполняется в пуле GENERATION.
 
@@ -556,8 +560,6 @@ class ChatController(ChatService, GenerationActivityService):
                 runtime_source = DialogueRuntimeSource(str(runtime_source).strip().lower())
             except ValueError:
                 runtime_source = DialogueRuntimeSource.NONE
-        if dialogue is not None and dialogue.conversation_id:
-            self.dialogue_runtime_state.update_from_context(dialogue, runtime_source)
         surface_character_ids = self._normalize_participants(list(participants or []))
         normalized_character_id = str(character_id or "").strip()
         if normalized_character_id and not any(
@@ -581,6 +583,17 @@ class ChatController(ChatService, GenerationActivityService):
         try:
             if cancellation is not None:
                 cancellation.raise_if_cancelled()
+            sessions = services().get_optional(UnitySessions)
+            exact_scope = None
+            if hardcore_actor_memory is not None:
+                exact_scope = HardcoreActorMemory.from_wire(hardcore_actor_memory)
+                if sessions is None or exact_scope.owner_id != character_id or not task_uid:
+                    raise InvalidTimelineOperation("Exact model task identity is not verified")
+                sessions.assert_actor_memory(exact_scope)
+            elif sessions is not None and sessions.active_requires_exact_actor_memory():
+                raise InvalidTimelineOperation("An active Hardcore turn needs a verified actor memory stamp")
+            elif dialogue is not None and dialogue.conversation_id:
+                self.dialogue_runtime_state.update_from_context(dialogue, runtime_source)
             effective_event_type = str(event_type or "chat")
             normalized_event_type = effective_event_type.strip().lower()
             if normalized_event_type in {"game_master_observe", "game_master_command"}:
@@ -591,6 +604,9 @@ class ChatController(ChatService, GenerationActivityService):
                     if isinstance(policy, dict)
                     else resolve_policy(model_event_type=effective_event_type)
                 )
+
+            if exact_scope is not None:
+                eff_policy = replace(eff_policy, allow_streaming=False, echo_to_ui=False)
 
             if task_uid:
                 self.event_bus.emit(Events.Task.UPDATE_TASK_STATUS, {
@@ -775,6 +791,7 @@ class ChatController(ChatService, GenerationActivityService):
                     timeline_event_id=timeline_event_id,
                     timeline_initiate=timeline_initiate,
                     timeline_turn=timeline_turn,
+                    hardcore_actor_memory=hardcore_actor_memory,
                     task_uid=task_uid,
                     trace_id=trace_id,
                     cancellation=cancellation,
@@ -790,6 +807,8 @@ class ChatController(ChatService, GenerationActivityService):
             if cancellation is not None:
                 cancellation.raise_if_cancelled()
 
+            if exact_scope is not None:
+                sessions.assert_actor_memory(exact_scope)
             if result is None:
                 trace_status = "error"
                 trace_error_stage = "generation"
@@ -932,8 +951,11 @@ class ChatController(ChatService, GenerationActivityService):
                 return None
 
             task_response_text = " " if structured_game_master_result and not response_text else response_text
-            task_structured_data = structured_data
-            if task_uid and not supports_interim_tool_speech(task_uid) and getattr(result, "tool_preludes", ()):
+            task_structured_data = None if exact_scope is not None else structured_data
+            if exact_scope is not None:
+                control_plane_trusted = False
+                structured_parse_level = ""
+            if exact_scope is None and task_uid and not supports_interim_tool_speech(task_uid) and getattr(result, "tool_preludes", ()):
                 task_response_text, task_structured_data = self._compose_unity_tool_reply(
                     task_response_text,
                     structured_data,
@@ -944,7 +966,9 @@ class ChatController(ChatService, GenerationActivityService):
                     "in final text and voice.",
                     task_uid, len(result.tool_preludes),
                 )
-            effective_character_name = self._resolve_character_name(effective_character_id)
+            effective_character_name = self._resolve_character_name(
+                exact_scope.template_id if exact_scope is not None else effective_character_id,
+            )
 
             if is_streaming and eff_policy.echo_to_ui:
                 # Мы НЕ вызываем PREPARE_STREAM_UI здесь, так как он будет вызван
@@ -962,6 +986,8 @@ class ChatController(ChatService, GenerationActivityService):
             if getattr(result, "roleplay_enabled", False):
                 voice_text = roleplay_spoken_text(voice_text)
 
+            if exact_scope is not None:
+                sessions.assert_actor_memory(exact_scope)
             if (response_text and voice_text and self.settings.get("USE_VOICEOVER") and eff_policy.allow_voiceover
                     and not (isinstance(voice_profile, dict) and voice_profile.get("voice_enabled") is False)):
                 if isinstance(voice_profile, dict):
@@ -996,6 +1022,7 @@ class ChatController(ChatService, GenerationActivityService):
                             "task_result": voice_task_result,
                             "character_id": effective_character_id,
                             "voice_profile": voice_profile,
+                            **({"hardcore_actor_memory": hardcore_actor_memory} if exact_scope is not None else {}),
                             "message_id": assistant_message_id,
                             "trace_id": trace_id,
                         })
@@ -1146,7 +1173,9 @@ class ChatController(ChatService, GenerationActivityService):
         trace_id = kwargs.get("trace_id")
         with trace_scope(trace_id):
             conversation_timeline = services().get_optional(ConversationTimeline)
-            if conversation_timeline is not None:
+            sessions = services().get_optional(UnitySessions)
+            if conversation_timeline is not None and (kwargs.get("hardcore_actor_memory") is not None
+                    or sessions is None or not sessions.active_requires_exact_actor_memory()):
                 game_state = kwargs.get("game_state") or {}
                 consumed = game_state.get("_timeline_event_ids") or ()
                 kwargs["timeline_turn"] = conversation_timeline.runtime.capture(
@@ -1212,7 +1241,11 @@ class ChatController(ChatService, GenerationActivityService):
         data = event.data or {}
         image_data = data.get("image_data", [])
         trace_id = self._ensure_perf_trace(data)
-        if "previous_player_message_source" in data:
+        sessions = services().get_optional(UnitySessions)
+        exact_mode = data.get("hardcore_actor_memory") is not None or (
+            sessions is not None and sessions.active_requires_exact_actor_memory()
+        )
+        if exact_mode or "previous_player_message_source" in data:
             player_message_source = parse_player_message_source(data.get("player_message_source"))
             previous_player_message_source = parse_player_message_source(
                 data.get("previous_player_message_source")
@@ -1229,7 +1262,7 @@ class ChatController(ChatService, GenerationActivityService):
         # повторить ровно тот же запрос. Копия — чтобы вызывающий не менял её потом.
         req_id = str(data.get("req_id") or "").strip()
         retry_message_id = str(data.get("unity_retry_message_id") or "")
-        if retry_message_id:
+        if retry_message_id and not exact_mode:
             current_source = player_message_source.value
             previous_source = previous_player_message_source.value
             if not UnityRetryStore.update_request_context(
@@ -1240,7 +1273,7 @@ class ChatController(ChatService, GenerationActivityService):
             ):
                 logger.error("Could not persist Unity retry source context %s", retry_message_id)
         if (
-            req_id
+            req_id and not exact_mode
             and not data.get("task_uid")
             and str(data.get("event_type") or "chat") == "chat"
         ):
@@ -1273,6 +1306,7 @@ class ChatController(ChatService, GenerationActivityService):
             player_message_source=player_message_source,
             previous_player_message_source=previous_player_message_source,
             gm_instruction_override=data.get("gm_instruction_override"),
+            hardcore_actor_memory=data.get("hardcore_actor_memory"),
             trace_id=trace_id,
         )
 

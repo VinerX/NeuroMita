@@ -533,7 +533,7 @@ class UnitySessionTests(unittest.TestCase):
 
 
 class ActorIdentityWireTests(unittest.IsolatedAsyncioTestCase):
-    async def test_only_game_role_can_enter_binding_handler(self):
+    async def test_only_current_game_input_owner_can_enter_binding_handler(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, Mock
         from game_connections.handlers.actions.timeline import TimelineAction
@@ -541,9 +541,11 @@ class ActorIdentityWireTests(unittest.IsolatedAsyncioTestCase):
         timeline = Mock()
         timeline.handle.return_value = {"actor_id": "Kind_exact_a", "epoch": 0}
         request = {"req_id": "binding", "command": "hardcore_actor_bind"}
-        for role, expected in (("desktop", False), ("", False), ("game", True)):
+        for role, owns_input, expected in (("desktop", False, False), ("", False, False),
+                                            ("game", False, False), ("game", True, True)):
             wire = AsyncMock()
-            context = SimpleNamespace(client_role=role, writer=object(), server=SimpleNamespace(send_json=wire))
+            context = SimpleNamespace(client_role=role, client_id="game-connection", writer=object(),
+                server=SimpleNamespace(send_json=wire, owns_player_input=Mock(return_value=owns_input)))
             with patch("game_connections.handlers.actions.timeline.use", return_value=timeline):
                 await TimelineAction().handle(request, context)
             response = wire.await_args.args[1]
@@ -552,9 +554,11 @@ class ActorIdentityWireTests(unittest.IsolatedAsyncioTestCase):
         timeline.handle.assert_called_once_with(request)
         timeline.reset_mock()
         request = {"req_id": "reset", "command": "hardcore_actor_death"}
-        for role, expected in (("desktop", False), ("", False), ("game", True)):
+        for role, owns_input, expected in (("desktop", False, False), ("", False, False),
+                                            ("game", False, False), ("game", True, True)):
             wire = AsyncMock()
-            context = SimpleNamespace(client_role=role, writer=object(), server=SimpleNamespace(send_json=wire))
+            context = SimpleNamespace(client_role=role, client_id="game-connection", writer=object(),
+                server=SimpleNamespace(send_json=wire, owns_player_input=Mock(return_value=owns_input)))
             with patch("game_connections.handlers.actions.timeline.use", return_value=timeline):
                 await TimelineAction().handle(request, context)
             self.assertEqual(wire.await_args.args[1]["ok"], expected)
@@ -575,7 +579,7 @@ class ActorIdentityWireTests(unittest.IsolatedAsyncioTestCase):
             registry.return_value.get_optional.return_value = sessions
             await CreateTaskAction().handle({"character": "Kind", "req_id": "unscoped"}, context)
         server._send_aborted_update.assert_awaited_once_with("game-connection", "answer", "Kind",
-            reason="Exact Hardcore dialogue is not available", req_id="unscoped")
+            reason="Missing exact Hardcore actor identity", req_id="unscoped")
         context.event_bus.emit.assert_not_called()
 
 

@@ -22,6 +22,20 @@ class HardcoreActorMemory:
     template_id: str
     epoch: int
 
+    @classmethod
+    def from_wire(cls, value):
+        if not isinstance(value, dict):
+            raise InvalidTimelineOperation("Missing exact Hardcore actor identity")
+        epoch = value.get("epoch")
+        if type(epoch) is not int or not 0 <= epoch <= 2_147_483_647:
+            raise InvalidTimelineOperation("Invalid Hardcore memory epoch")
+        return cls(*(UnitySessions._identity(value.get(key)) for key in
+                     ("session_id", "branch_id", "actor_instance_id", "character_id")), epoch)
+
+    def to_wire(self):
+        return {"session_id": self.session_id, "branch_id": self.branch_id,
+                "actor_instance_id": self.actor_id, "character_id": self.template_id, "epoch": self.epoch}
+
     @property
     def owner_id(self):
         scope = JsonDocument({"session_id": self.session_id, "instance_id": self.actor_id}).canonical
@@ -126,7 +140,10 @@ class UnitySessions:
     def _actor_memory_run(self, session_id, branch_id, *, active=True):
         session_id = self._identity(session_id)
         branch_id = self._identity(branch_id)
-        branch = self.runtime.repository.get_branch(branch_id)
+        try:
+            branch = self.runtime.repository.get_branch(branch_id)
+        except TimelineNotFound as error:
+            raise InvalidTimelineOperation("No verified Ironman branch for this actor") from error
         policy = self.store.hardcore_policy(session_id)
         if not policy or policy["workspace"] != self.runtime.workspace_name or branch.session_id != session_id:
             raise InvalidTimelineOperation("No verified Ironman run for this actor")
@@ -152,11 +169,11 @@ class UnitySessions:
             return HardcoreActorMemory(session_id, branch_id, actor_id, bound["template_id"], bound["epoch"])
 
     @contextmanager
-    def actor_memory_access(self, scope: HardcoreActorMemory):
+    def actor_memory_access(self, scope: HardcoreActorMemory, *, wait=True):
         """Short read/write lease: no scoped mutation can race a committed reset."""
         # Do not acquire the service guard under StateBarrier: resets acquire the
         # service guard first and wait for short accesses to drain.
-        with self.runtime.state.access(wait=True):
+        with self.runtime.state.access(wait=wait):
             self._actor_memory_run(scope.session_id, scope.branch_id)
             current = self.store.actor_memory(scope.session_id, scope.actor_id)
             if not current or current["pending_death_id"] or current["epoch"] != scope.epoch or (
@@ -338,7 +355,7 @@ class UnitySessions:
             "contract_version": 1,
             "capabilities": {
                 "joint_sessions": True, "actor_identity": True, "actor_memory_reset": True,
-                # The exact model route is deliberately unavailable in this build.
+                # A scoped player speech slice does not establish full, game-verified capabilities.
                 "exact_dialogue": False, "exact_rag": False, "exact_tts": False,
             },
             "active_session_id": branch.session_id,

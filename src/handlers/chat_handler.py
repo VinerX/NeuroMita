@@ -275,12 +275,16 @@ class ChatModel:
         request_timeout = float(request_options.get("request_timeout", 240) or 240)
         suppress_failure_events = bool(request_options.get("suppress_failure_events", False))
         cancellation = request_options.get("cancellation")
+        suppress_capture = request_options.get("suppress_context_capture") is True
+        preflight = request_options.get("provider_preflight")
 
         self._log_generation_start(preset_id)
 
         _last_req: list = [None]
 
         def build_request(preset_settings, effective_model: str) -> LLMRequest:
+            if callable(preflight):
+                preflight()
             cfg = self.cfg_loader.effective_for_preset(self.cfg, preset_settings, effective_model)
 
             native_parameters = getattr(preset_settings, "native_parameters", None)
@@ -345,7 +349,8 @@ class ChatModel:
             req.extra["tool_manager"] = self.tool_manager
             # UI context inspection must identify this exact request even when
             # finetune collection is disabled or several Mitas answer at once.
-            req.extra["context_snapshot_id"] = f"ctx_{uuid.uuid4().hex}"
+            if not suppress_capture:
+                req.extra["context_snapshot_id"] = f"ctx_{uuid.uuid4().hex}"
             req.extra["http_timeout_seconds"] = float(request_timeout)
             if preset_settings.protocol_id == "openrouter_default":
                 routing = normalize_openrouter_routing(preset_settings.openrouter_routing)
@@ -374,10 +379,11 @@ class ChatModel:
                 # This is executed on a generation worker, not the UI thread.
                 # Save synchronously so a response cannot race ahead and replace
                 # the immutable request snapshot before it is written.
-                _save_last_request_context(
-                    req,
-                    character_name=str(context_character_name or ""),
-                )
+                if not suppress_capture:
+                    _save_last_request_context(
+                        req,
+                        character_name=str(context_character_name or ""),
+                    )
             except Exception:
                 pass
             return req
@@ -405,7 +411,7 @@ class ChatModel:
 
         self.last_error = self.request_runner.last_error
 
-        if response_text and _last_req[0]:
+        if response_text and _last_req[0] and not suppress_capture:
             if not isinstance(response_text.raw, dict):
                 response_text.raw = {}
             response_text.raw["context_snapshot_id"] = str(
@@ -475,7 +481,7 @@ class ChatModel:
             cleaned_response = response_text.text
             if cleaned_response:
                 response_text.text = cleaned_response
-                if _last_req[0]:
+                if _last_req[0] and not suppress_capture:
                     try:
                         _save_last_response_context(
                             _last_req[0],

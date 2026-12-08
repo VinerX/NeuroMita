@@ -3,6 +3,11 @@ from __future__ import annotations
 
 from typing import Any, Dict, Iterable
 
+from core.services import services
+from core.state_barrier import StateUnavailable
+from services.contracts import TaskService
+from services.hardcore_task_lease import require_task_actor_memory
+from services.unity_sessions import UnitySessions
 from domain.action_refs import action_ref
 from game_connections.handlers.registry import RequestContext
 from managers.character_resource_manager import get_character_resource_manager
@@ -62,6 +67,23 @@ class ActionReceiptAction:
         receipts = parse_receipts(turn_uid, items)
         if not character or not turn_uid or not receipts:
             await ctx.server.send_error(ctx.writer, "Invalid action_receipt payload")
+            return
+
+        try:
+            tasks = services().get_optional(TaskService)
+            task = tasks.get_task(turn_uid) if tasks is not None else None
+            scope = require_task_actor_memory(task, client_id=getattr(ctx, "client_id", ""), wait=False)
+            if scope is not None:
+                if ctx.client_role != "game" or not ctx.server.owns_player_input(ctx.client_id):
+                    raise StateUnavailable("Hardcore task game connection expired")
+                # This rollout does not admit Hardcore action intents. A packet
+                # cannot invent an action by naming a real, current turn.
+                raise StateUnavailable("Hardcore actions are not enabled")
+            sessions = services().get_optional(UnitySessions)
+            if sessions is not None and sessions.active_requires_exact_actor_memory():
+                raise StateUnavailable("Receipt is not for an exact Hardcore turn")
+        except StateUnavailable:
+            await ctx.server.send_error(ctx.writer, "Action receipt is unavailable")
             return
 
         received = len(items) if isinstance(items, (list, tuple)) else 0

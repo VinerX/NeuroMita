@@ -809,6 +809,7 @@ class ChatGenerationRequest:
     timeline_event_id: Optional[str] = None
     timeline_initiate: bool = False
     timeline_turn: TimelineTurn | None = None
+    hardcore_actor_memory: Optional[Dict[str, Any]] = None
     task_uid: Optional[str] = None
     policy: Optional[RequestPolicy] = None
     disable_history_compression: bool = False

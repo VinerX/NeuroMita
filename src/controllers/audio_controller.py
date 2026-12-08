@@ -3,6 +3,7 @@ from core.error_utils import format_exception
 import os
 import glob
 from typing import Optional
+from contextlib import contextmanager, ExitStack
 
 from handlers.audio_handler import AudioHandler
 from main_logger import logger
@@ -13,6 +14,8 @@ from core.services import services, use
 from core.cancellation import CancellationToken, OperationCancelledError
 from core.state_barrier import StateLease, StateUnavailable, state_job, state_operation
 from services.timeline_runtime import SessionTimelineRuntime
+from services.hardcore_task_lease import actor_memory_access, require_task_actor_memory, task_actor_memory
+from services.unity_sessions import UnitySessions
 from services.contracts import (
     AudioStateService,
     GameLinkService,
@@ -115,15 +118,39 @@ class AudioController(AudioStateService):
         if cancellation is not None:
             cancellation.raise_if_cancelled()
 
-    async def _run_voice_scope(self, operation, character_id, cancellation):
+    @staticmethod
+    @contextmanager
+    def _hardcore_voice_access(scope, client_id, task_uid):
+        with actor_memory_access(scope, wait=False):
+            if scope is not None:
+                game = services().get_optional(GameLinkService)
+                if game is None or game.player_turn_owner() != client_id:
+                    raise StateUnavailable("Hardcore voice owner changed")
+                tasks = services().get_optional(TaskService)
+                task = tasks.get_task(task_uid) if tasks is not None and task_uid else None
+                if (task is None or task_actor_memory(task) != scope or task.data.get("client_id") != client_id
+                        or task.status not in (TaskStatus.PENDING, TaskStatus.VOICING)):
+                    raise StateUnavailable("Hardcore voice task no longer accepts audio")
+            yield
+
+    async def _run_voice_scope(self, operation, character_id, cancellation, scope=None, client_id=None, task_uid=None):
         runtime = services().get_optional(SessionTimelineRuntime)
         try:
-            if runtime is None:
+            with ExitStack() as stack:
+                # The timeline registration is for cancellation only. It must
+                # never renew the original task's actor-memory epoch.
+                with self._hardcore_voice_access(scope, client_id, task_uid):
+                    if runtime is not None:
+                        turn = runtime.capture(character_id=scope.owner_id if scope else str(character_id or ""))
+                        stack.enter_context(runtime.turn_scope(turn, cancellation=cancellation))
+                    elif scope is not None:
+                        raise StateUnavailable("Hardcore voice timeline is unavailable")
                 await operation
-            else:
-                turn = runtime.capture(character_id=str(character_id or ""))
-                with runtime.turn_scope(turn, cancellation=cancellation):
-                    await operation
+        except StateUnavailable:
+            if scope is None:
+                raise
+            if cancellation is not None:
+                cancellation.cancel("Hardcore voice admission expired")
         finally:
             operation.close()
 
@@ -203,6 +230,27 @@ class AudioController(AudioStateService):
         interim_tool = data.get("interim_tool") if isinstance(data.get("interim_tool"), dict) else None
         perf_mark(trace_id, "tts.controller_received")
 
+        scope = None
+        client_id = None
+        lookup_uid = task_uid or (interim_tool or {}).get("uid")
+        tasks = services().get_optional(TaskService) if lookup_uid else None
+        task = tasks.get_task(lookup_uid) if tasks is not None else None
+        sessions = services().get_optional(UnitySessions)
+        try:
+            scope = require_task_actor_memory(task)
+            if scope is None and (data.get("hardcore_actor_memory") is not None or (
+                    sessions is not None and sessions.active_requires_exact_actor_memory())):
+                raise StateUnavailable("Hardcore voice needs its original exact task")
+            if scope is not None:
+                client_id = task.data["client_id"]
+                if (not task_uid or interim_tool is not None or
+                        data.get("character_id") not in (None, "", scope.owner_id)):
+                    return  # Interim/tool speech is not admitted for Hardcore.
+                with self._hardcore_voice_access(scope, client_id, task_uid):
+                    pass
+        except StateUnavailable:
+            return
+
         character_id = data.get("character_id")
         voice_profile = data.get("voice_profile")
         if not character_id and isinstance(voice_profile, dict):
@@ -231,12 +279,16 @@ class AudioController(AudioStateService):
         loop_service = use(LoopService)
         if not loop_service.is_running():
             logger.error("Ошибка: Цикл событий не готов.")
-            if task_uid:
-                self._update_task_failed_voiceover(
-                    task_uid, VoiceFailure(VoiceFailureCode.RUNTIME_UNAVAILABLE),
-                    task_result=task_result,
-                )
-            self._emit_interim_ready(interim_tool)
+            try:
+                with self._hardcore_voice_access(scope, client_id, task_uid):
+                    if task_uid:
+                        self._update_task_failed_voiceover(
+                            task_uid, VoiceFailure(VoiceFailureCode.RUNTIME_UNAVAILABLE),
+                            task_result=task_result,
+                        )
+                    self._emit_interim_ready(interim_tool)
+            except StateUnavailable:
+                pass
             self.waiting_answer = False
             (
                 performance_traces().finish(trace_id, "error", error_stage="tts")
@@ -251,6 +303,21 @@ class AudioController(AudioStateService):
         self._active_voice_token = cancellation
         self._waiting_lease = lease
         self.voiceover_method = self.settings.get("VOICEOVER_METHOD", "Local")
+
+        if scope is not None:
+            method = self.voiceover_method
+            operation = self._synthesize_hardcore_voice(
+                scope=scope, client_id=client_id, task_uid=task_uid, method=method,
+                speaker=speaker, text=original_text, voice_text=text_for_voice,
+                voice_profile=voice_profile, task_result=task_result,
+                state_lease=lease, cancellation=cancellation, trace_id=trace_id,
+            )
+            try:
+                loop_service.run(self._run_voice_scope(operation, scope.owner_id, cancellation, scope, client_id, task_uid))
+            except Exception:
+                operation.close()
+                cancellation.cancel("Hardcore voice could not start")
+            return
 
         try:
             if self.voiceover_method == "TG":
@@ -327,6 +394,58 @@ class AudioController(AudioStateService):
                 self._update_task_failed_voiceover(task_uid, e, task_result=task_result)
             self._emit_interim_ready(interim_tool)
             self.waiting_answer = False
+
+    async def _synthesize_hardcore_voice(
+        self, *, scope, client_id, task_uid, method, speaker, text, voice_text, voice_profile,
+        task_result, state_lease, cancellation, trace_id=None,
+    ):
+        result_path = None
+        published = False
+        try:
+            self._require_voice_scope(state_lease, cancellation)
+            with self._hardcore_voice_access(scope, client_id, task_uid):
+                pass
+            with perf_span(trace_id, "tts.synthesis", method=method.lower()):
+                if method == "TG":
+                    result_path = await use(TelegramService).send_voice(voice_text, speaker, 0)
+                    if not result_path or not os.path.isfile(result_path) or os.path.getsize(result_path) == 0:
+                        raise RuntimeError("Telegram voiceover did not produce an audio file")
+                elif method == "API":
+                    result_path = await use(RemoteVoiceService).synthesize(text, character_id=scope.template_id)
+                elif method == "Local":
+                    result_path = await use(LocalVoiceService).synthesize(
+                        voice_text, character_id=scope.template_id, voice_profile=voice_profile,
+                    )
+                else:
+                    raise RuntimeError("Unsupported voice method")
+            self._require_voice_scope(state_lease, cancellation)
+            with self._hardcore_voice_access(scope, client_id, task_uid):
+                if not result_path:
+                    raise RuntimeError("Voiceover did not produce an audio file")
+                self.event_bus.emit(Events.Task.UPDATE_TASK_STATUS, {
+                    "uid": task_uid, "status": TaskStatus.SUCCESS,
+                    "result": self._with_generated_task_result(task_result, {"voiceover_path": result_path}),
+                })
+                published = True
+        except (StateUnavailable, OperationCancelledError):
+            pass
+        except Exception as error:
+            try:
+                self._require_voice_scope(state_lease, cancellation)
+                with self._hardcore_voice_access(scope, client_id, task_uid):
+                    self._update_task_failed_voiceover(task_uid, error, task_result=task_result)
+            except (StateUnavailable, OperationCancelledError):
+                pass
+        finally:
+            if result_path and not published:
+                try:
+                    os.remove(result_path)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    logger.warning("[Voice] Failed to remove undelivered Hardcore audio file")
+            if self._voice_scope_current(state_lease, cancellation):
+                self.waiting_answer = False
 
     async def run_send_and_receive(
         self,

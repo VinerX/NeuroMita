@@ -5,6 +5,8 @@ import base64
 import datetime
 import os
 from dataclasses import dataclass
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Callable, Optional
 
 from main_logger import logger
@@ -29,9 +31,24 @@ class ConversationWriteResult:
 
 class ConversationEventWriter:
     def __init__(self, character_ref_resolver: Callable[[str], Any], timeline: ConversationTimeline | None = None):
-        self._get_character_ref = character_ref_resolver
+        self._resolve_character_ref = character_ref_resolver
+        self._exact_actor = ContextVar("exact_conversation_actor", default=None)
         self._identity_resolver = DialogueIdentityResolver(character_ref_resolver)
         self.timeline = timeline
+
+    @contextmanager
+    def scope_exact_actor(self, character):
+        token = self._exact_actor.set(character)
+        try:
+            yield
+        finally:
+            self._exact_actor.reset(token)
+
+    def _get_character_ref(self, character_id):
+        exact = self._exact_actor.get()
+        if exact is not None:
+            return exact if exact.char_id == character_id else None
+        return self._resolve_character_ref(character_id)
 
     def begin_turn(self, request, character_id: str):
         if self.timeline is None:
@@ -112,6 +129,12 @@ class ConversationEventWriter:
         responder_character_id: str,
     ) -> list[str]:
         """Resolve history owners from Unity's actor roster, not transport aliases."""
+        # HC admission verifies the live owner before reaching this writer.
+        # The transport roster is useful role-play metadata, not permission
+        # to disclose exact actor history to canonical template owners.
+        exact = self._exact_actor.get()
+        if exact is not None:
+            return [exact.char_id] if responder_character_id == exact.char_id else []
         roster_ids = [
             str(self._dialogue_value(participant, "character_id", "") or "").strip()
             for participant in self._dialogue_value(dialogue, "participants", []) or []
@@ -570,7 +593,7 @@ class ConversationEventWriter:
         changes: list[dict] | None,
     ) -> dict[str, dict]:
         observer_character_id = str(observer_character_id or "").strip()
-        if not changes or not observer_character_id:
+        if not changes or not observer_character_id or observer_character_id.startswith("hc_actor_"):
             return {}
         character = self._get_character_ref(observer_character_id)
         if character is None:

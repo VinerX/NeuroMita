@@ -2,7 +2,13 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
-from core.services import use
+from contextlib import contextmanager
+
+from core.services import services, use
+from core.state_barrier import StateUnavailable
+from game_connections.hardcore_dialogue_wire import hardcore_task_body
+from services.hardcore_task_lease import actor_memory_access, require_task_actor_memory
+from services.unity_sessions import UnitySessions
 from services.contracts import SettingsService, TaskService, TelegramService
 from managers.task_manager import TaskStatus
 from game_connections.handlers.registry import RequestContext
@@ -18,6 +24,29 @@ class GetTaskStatusAction:
         task = use(TaskService).get_task(task_uid)
         if not task:
             await ctx.server.send_error(ctx.writer, f"Task {task_uid} not found")
+            return
+
+        try:
+            scope = require_task_actor_memory(task, client_id=getattr(ctx, "client_id", ""), wait=False)
+            if scope is not None:
+                @contextmanager
+                def guard():
+                    with actor_memory_access(scope, wait=False):
+                        if ctx.client_role != "game" or not ctx.server.owns_player_input(ctx.client_id):
+                            raise StateUnavailable("Hardcore task game connection expired")
+                        yield
+
+                with guard():
+                    response = hardcore_task_body(task, scope)
+                if not await ctx.server.send_json(ctx.writer, response, guard=guard):
+                    await ctx.server.send_error(ctx.writer, "Task is unavailable")
+                return
+
+            sessions = services().get_optional(UnitySessions)
+            if sessions is not None and sessions.active_requires_exact_actor_memory():
+                raise StateUnavailable("Task is not an exact Hardcore turn")
+        except StateUnavailable:
+            await ctx.server.send_error(ctx.writer, "Task is unavailable")
             return
 
         response = task.to_dict()

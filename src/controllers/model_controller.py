@@ -61,6 +61,8 @@ from services.tool_prompt import render_tools_for_prompt
 from services.interim_tool_speech import supports_interim_tool_speech
 from domain.world_character_relations import get_world_context_text
 from domain.conversation_message_ids import ConversationMessageIds
+from domain.timeline.errors import InvalidTimelineOperation
+from services.unity_sessions import HardcoreActorMemory, UnitySessions
 from domain.working_state import working_state_transition
 from services.conversation_timeline import ConversationTimeline
 from utils.structured_response_parser import (
@@ -154,6 +156,12 @@ def _assert_timeline_current(controller) -> None:
 def _timeline_effect_scope(controller):
     timeline = getattr(getattr(controller, "event_writer", None), "timeline", None)
     return timeline.runtime.writing() if timeline is not None else nullcontext()
+
+
+def _hardcore_speech_text(text):
+    # This first route carries only speech. The legacy inline parser sees no
+    # angle-bracket command delimiters even for malformed provider markup.
+    return re.sub(r"<[^<>]*>", "", str(text or "")).replace("<", "").replace(">", "").strip()
 
 
 def _emit_tool_turn_voiceover(
@@ -1450,7 +1458,22 @@ class ModelController(GenerationService, ModelStateService):
     def generate_chat(self, request: ChatGenerationRequest) -> Optional[ChatGenerationResult]:
         if request.cancellation is not None:
             request.cancellation.raise_if_cancelled()
-        if request.character_id:
+        sessions = services().get_optional(UnitySessions)
+        scope = None
+        if request.hardcore_actor_memory is not None:
+            scope = HardcoreActorMemory.from_wire(request.hardcore_actor_memory)
+            if (sessions is None or request.character_id != scope.owner_id
+                    or request.event_type != "chat" or str(request.sender).casefold() != "player"
+                    or request.image_data):
+                raise InvalidTimelineOperation("Unsupported exact actor model request")
+            dialogue = parse_dialogue_turn_context(request.dialogue)
+            if dialogue is not None and dialogue.responder_actor_id and dialogue.responder_actor_id != scope.actor_id:
+                raise InvalidTimelineOperation("The response belongs to a different exact Mita")
+            registry = use(CharacterRegistry)
+            char = registry.get_exact_actor(scope, sessions)
+        elif sessions is not None and sessions.active_requires_exact_actor_memory():
+            raise InvalidTimelineOperation("An active Hardcore turn needs a verified actor memory stamp")
+        elif request.character_id:
             char = self._get_character_ref(str(request.character_id))
             if char is None:
                 logger.error(f"generate_chat: неизвестный character_id='{request.character_id}'.")
@@ -1481,18 +1504,32 @@ class ModelController(GenerationService, ModelStateService):
             perf_mark(request.trace_id, "generation.character_lock_acquired")
             timeline = getattr(self.event_writer, "timeline", None)
             if timeline is None:
+                if scope is not None:
+                    raise InvalidTimelineOperation("Exact actor generation requires the session timeline")
                 return self._generate_chat_serialized(request, char)
             runtime = timeline.runtime
-            with runtime.turn_scope(
-                request.timeline_turn or runtime.capture(character_id=str(char.char_id)),
-                cancellation=request.cancellation,
-            ):
+            if scope is not None and runtime is not sessions.runtime:
+                raise InvalidTimelineOperation("The exact actor belongs to another timeline runtime")
+            access = (lambda: sessions.actor_memory_access(scope)) if scope is not None else nullcontext
+            with access():
+                if scope is not None and request.timeline_turn is not None and (
+                        request.timeline_turn.character_id != scope.owner_id):
+                    raise InvalidTimelineOperation("A queued turn belongs to a different memory owner")
+                pending_turn = request.timeline_turn or runtime.capture(character_id=str(char.char_id))
+            writer_scope = self.event_writer.scope_exact_actor(char) if scope is not None else nullcontext()
+            with writer_scope, runtime.turn_scope(pending_turn, cancellation=request.cancellation):
                 policy = request.policy or resolve_policy(model_event_type=request.event_type)
-                if not policy.write_to_history:
-                    return self._generate_chat_serialized(request, char)
-                turn = self.event_writer.begin_turn(request, str(char.char_id))
-                with runtime.turn_scope(turn):
-                    return self._generate_chat_serialized(request, char)
+                if policy.write_to_history:
+                    with access():
+                        turn = self.event_writer.begin_turn(request, str(char.char_id))
+                    with runtime.turn_scope(turn):
+                        result = self._generate_chat_serialized(request, char)
+                else:
+                    result = self._generate_chat_serialized(request, char)
+                if scope is not None:
+                    with access():
+                        runtime.assert_current()
+                return result
 
     def _generate_chat_serialized(self, request: ChatGenerationRequest, char) -> Optional[ChatGenerationResult]:
         if request.dialogue is not None and not hasattr(request.dialogue, "participants"):
@@ -1523,6 +1560,8 @@ class ModelController(GenerationService, ModelStateService):
 
         char_id = getattr(char, "char_id", "") or ""
         char_name = getattr(char, "display_name", "") or ""
+        exact = request.hardcore_actor_memory is not None
+        template_id = getattr(char, "template_id", char_id) if exact else char_id
         is_game_master = char_id.casefold() == "gamemaster"
         character_profile = runtime_profile_for(char)
 
@@ -1537,7 +1576,7 @@ class ModelController(GenerationService, ModelStateService):
             and policy.react_level != 1
         ):
             prompt_set_path = getattr(char, "base_data_path", None)
-            with perf_span(trace_id, "generation.rag"):
+            with perf_span(trace_id, "generation.rag"), _timeline_effect_scope(self) if exact else nullcontext():
                 rag_context = self.process_rag(char_id, system_input, user_input, prompt_set_path=prompt_set_path)
         if request.cancellation is not None:
             request.cancellation.raise_if_cancelled()
@@ -1548,11 +1587,12 @@ class ModelController(GenerationService, ModelStateService):
         if not is_game_master and character_profile.core_memory_enabled:
             try:
                 from managers.core_memory_triggers import core_memory_context
-                core_memory_context_text = core_memory_context(user_input, character_id=char_id)
+                with _timeline_effect_scope(self) if exact else nullcontext():
+                    core_memory_context_text = core_memory_context(user_input, character_id=char_id)
             except Exception as _core_err:
                 logger.warning(f"[{char_id}] core-memory trigger check failed (ignored): {format_exception(_core_err)}")
 
-        game_state = (
+        game_state = {} if exact else (
             copy.deepcopy(request.game_state)
             if request.game_state
             else self._get_game_state_for_character(char_id)
@@ -1567,7 +1607,7 @@ class ModelController(GenerationService, ModelStateService):
             or ""
         ).strip()
         character_world_context = "" if character_profile.scene_context_key else get_world_context_text(
-            character_id=char_id,
+            character_id=template_id,
             world_id=character_world,
         )
         if character_world_context:
@@ -1602,7 +1642,7 @@ class ModelController(GenerationService, ModelStateService):
         # Пресет резолвим ДО capabilities. Раньше capabilities брались у текущего
         # пресета, а запрос уходил в пресет персонажа — structured_output мог не
         # совпадать с тем, что реально поддерживает провайдер.
-        preset_id = self._resolve_preset_id(event_type, policy, char_id)
+        preset_id = self._resolve_preset_id(event_type, policy, template_id)
 
         effective_capabilities = {}
         effective_preset = None
@@ -1621,7 +1661,7 @@ class ModelController(GenerationService, ModelStateService):
             effective_capabilities["structured_output"] = True
 
         _tools_on = (
-            bool(self.settings.get("TOOLS_ON", True))
+            not exact and bool(self.settings.get("TOOLS_ON", True))
             and not is_game_master
             and character_profile.tools_enabled
             and bool(effective_capabilities.get("tools_prompt_enabled", True))
@@ -1633,7 +1673,7 @@ class ModelController(GenerationService, ModelStateService):
         skill_mode = str(
             self.settings.get("SKILL_LOADING_MODE", "on_demand") or "on_demand"
         ).strip().lower()
-        eager_skills = skill_mode == "eager"
+        eager_skills = not exact and skill_mode == "eager"
         _enabled_tools = [
             n for n in _ALL_TOOLS_LIST
             if self.settings.get(f"TOOL_ENABLED_{n}", _DEFAULT_TOOL_ENABLED.get(n, False))
@@ -1685,7 +1725,8 @@ class ModelController(GenerationService, ModelStateService):
         effective_capabilities["schema_reasoning"] = self._resolve_preset_bool(
             effective_preset, "schema_reasoning", "SCHEMA_REASONING", default=False
         )
-        effective_capabilities["action_memory"] = bool(
+        effective_capabilities["hardcore_exact_speech_only"] = exact
+        effective_capabilities["action_memory"] = not exact and bool(
             self.settings.get("ENABLE_ACTION_MEMORY", False)
         )
 
@@ -1860,20 +1901,21 @@ class ModelController(GenerationService, ModelStateService):
             previous_player_message_source=request.previous_player_message_source,
             gm_instruction_override=request.gm_instruction_override,
         )
-        self._capture_generation_input(
-            request=request,
-            char_id=char_id,
-            char_name=char_name,
-            policy=policy,
-            prompt_request=prompt_request,
-            original_image_data=original_image_data,
-            image_data_after_processing=image_data,
-            image_descriptions=image_descriptions,
-        )
+        if not exact:
+            self._capture_generation_input(
+                request=request,
+                char_id=char_id,
+                char_name=char_name,
+                policy=policy,
+                prompt_request=prompt_request,
+                original_image_data=original_image_data,
+                image_data_after_processing=image_data,
+                image_descriptions=image_descriptions,
+            )
 
         try:
             with perf_span(trace_id, "generation.prompt_build"):
-                with character_lock(char_id):
+                with _timeline_effect_scope(self) if exact else nullcontext(), character_lock(char_id):
                     prompt_data = use(PromptBuilderService).build(prompt_request)
             if request.cancellation is not None:
                 request.cancellation.raise_if_cancelled()
@@ -1908,7 +1950,8 @@ class ModelController(GenerationService, ModelStateService):
         effective_capabilities["roleplay_enabled"] = roleplay_enabled
 
         if event_type == "chat":
-            self._record_context_snapshot(char_id, "chat", combined_messages)
+            if not exact:
+                self._record_context_snapshot(char_id, "chat", combined_messages)
 
         active_pricing = None
         try:
@@ -1946,6 +1989,18 @@ class ModelController(GenerationService, ModelStateService):
                     not image_data and getattr(message_source, "value", message_source) in {"game", "application"}):
                 # Records a real request only; never schedules a generation for health.
                 health_ticket = health_probe(preset_id, task_uid or req_id)
+            preflight = None
+            if exact:
+                sessions = use(UnitySessions)
+                scope = HardcoreActorMemory.from_wire(request.hardcore_actor_memory)
+
+                def preflight():
+                    sessions.assert_actor_memory(scope)
+                    if request.cancellation is not None:
+                        request.cancellation.raise_if_cancelled()
+
+                preflight()
+                _assert_timeline_current(self)
             with perf_span(trace_id, "llm.total", streaming=bool(policy.allow_streaming)):
                 llm_response = self.model.generate(
                     combined_messages,
@@ -1957,6 +2012,8 @@ class ModelController(GenerationService, ModelStateService):
                     request_options_override={
                         "trace_id": trace_id,
                         "cancellation": request.cancellation,
+                        **({"suppress_context_capture": True, "provider_preflight": preflight,
+                            "suppress_failure_events": True} if exact else {}),
                         "failure_context": {
                             "message_id": ConversationMessageIds.incoming(req_id) if req_id else "",
                             "character_id": char_id,
@@ -2080,10 +2137,10 @@ class ModelController(GenerationService, ModelStateService):
 
             with _timeline_effect_scope(self), character_lock(char_id):
                 with perf_span(trace_id, "generation.nlp_postprocess"):
-                    processed = char.process_response_nlp_commands(
-                        visible_raw,
-                        self.settings.get("SAVE_MISSED_MEMORY", False),
-                    )
+                    processed = (_hardcore_speech_text(visible_raw) if exact else
+                                 char.process_response_nlp_commands(
+                                     visible_raw, self.settings.get("SAVE_MISSED_MEMORY", False),
+                                 ))
                 if hasattr(char, "flush_variables"):
                     char.flush_variables()
                 created_memory_ids = list(getattr(char, "_last_created_memory_ids", None) or [])
@@ -2140,7 +2197,8 @@ class ModelController(GenerationService, ModelStateService):
                         dialogue=request.dialogue,
                     )
                     assistant_message_id = history_write.assistant_message_id
-                    self._publish_history_commit(history_write, character_id=char_id)
+                    if not exact:
+                        self._publish_history_commit(history_write, character_id=char_id)
 
             self._store_last_usage(
                 llm_response.usage,
@@ -2155,14 +2213,15 @@ class ModelController(GenerationService, ModelStateService):
 
             self._consume_temporary_system_infos(char_id, extra_system_infos)
 
-            self.event_bus.emit(Events.History.MESSAGE_COMPLETED, {
-                "character_id": char_id,
-                "character_ref": char,
-                "user_input": visible_user_input,
-                "assistant_output": final_text,
-                "created_memory_ids": created_memory_ids,
-                "inline_graph_json": inline_graph_json,
-            })
+            if not exact:
+                self.event_bus.emit(Events.History.MESSAGE_COMPLETED, {
+                    "character_id": char_id,
+                    "character_ref": char,
+                    "user_input": visible_user_input,
+                    "assistant_output": final_text,
+                    "created_memory_ids": created_memory_ids,
+                    "inline_graph_json": inline_graph_json,
+                })
 
             return ChatGenerationResult(
                 text=final_text,
@@ -2500,6 +2559,14 @@ class ModelController(GenerationService, ModelStateService):
                 control_plane_trusted=False,
             )
 
+        exact = bool((capabilities or {}).get("hardcore_exact_speech_only"))
+        if exact:
+            from schemas.structured_response import ResponseSegment, StructuredResponse
+
+            structured = StructuredResponse(segments=[
+                ResponseSegment(text=text) for segment in structured.segments
+                if (text := _hardcore_speech_text(segment.text))
+            ])
         profile = (capabilities or {}).get("structured_response_profile")
         tool_mode = ((capabilities or {}).get('tool_mode') or {}).get('effective', '')
         try:
@@ -2548,17 +2615,17 @@ class ModelController(GenerationService, ModelStateService):
         # Apply and snapshot character state in a short critical section. Tool
         # execution and any follow-up provider request happen after this lock.
         with _timeline_effect_scope(self), character_lock(char_id):
-            normalized = char.process_structured_response(
-                structured,
-                save_as_missed=self.settings.get("SAVE_MISSED_MEMORY", False),
+            normalized = None if exact else char.process_structured_response(
+                structured, save_as_missed=self.settings.get("SAVE_MISSED_MEMORY", False),
             )
             if normalized is not None:
                 from schemas.structured_response import StructuredResponse
                 if not isinstance(normalized, StructuredResponse):
                     raise TypeError("Character postprocessing must return StructuredResponse or None")
                 structured = normalized
-            from services.mita_stages import get_mita_stage_service
-            get_mita_stage_service().observe_response(char, structured)
+            if not exact:
+                from services.mita_stages import get_mita_stage_service
+                get_mita_stage_service().observe_response(char, structured)
             if hasattr(char, "flush_variables"):
                 char.flush_variables()
             created_memory_ids = list(getattr(char, "_last_created_memory_ids", None) or [])
@@ -2719,7 +2786,8 @@ class ModelController(GenerationService, ModelStateService):
                     dialogue=dialogue,
                 )
                 assistant_message_id = history_write.assistant_message_id
-                self._publish_history_commit(history_write, character_id=char_id)
+                if not exact:
+                    self._publish_history_commit(history_write, character_id=char_id)
 
         self._store_last_usage(
             usage,
@@ -2748,16 +2816,17 @@ class ModelController(GenerationService, ModelStateService):
                 logger.warning(f"[ModelController] Failed to build graph JSON from structured entities/relations: {format_exception(_ge)}")
 
         # Notify graph extraction (and any future subscribers).
-        self.event_bus.emit(Events.History.MESSAGE_COMPLETED, {
-            "character_id": char_id,
-            "character_ref": char,
-            "user_input": user_input,
-            "assistant_output": final_text,
-            "created_memory_ids": created_memory_ids,
-            "inline_graph_json": inline_graph_json,
-            "memories_already_tagged": True,
-            "from_structured_output": True,
-        })
+        if not exact:
+            self.event_bus.emit(Events.History.MESSAGE_COMPLETED, {
+                "character_id": char_id,
+                "character_ref": char,
+                "user_input": user_input,
+                "assistant_output": final_text,
+                "created_memory_ids": created_memory_ids,
+                "inline_graph_json": inline_graph_json,
+                "memories_already_tagged": True,
+                "from_structured_output": True,
+            })
 
         return ChatGenerationResult(
             text=final_text,

@@ -37,7 +37,7 @@ and closes state admission until Unity reconciles it. There is deliberately no
 timeout that automatically releases an uncertain two-process transition.
 
 The optional legacy binding preserves physical save IDs and labels `default`'s
-session as `Песочница`; it does not move or delete history or Unity save files.
+session as `РџРµСЃРѕС‡РЅРёС†Р°`; it does not move or delete history or Unity save files.
 New sessions currently inherit the current mutable state with an independent
 conversation timeline. A pristine-new-game policy requires a separate explicit
 initial snapshot; it is not represented as a fake reset here.
@@ -148,3 +148,27 @@ flag is not proof of working generation. On a replacement preset/connection
 the client no longer accepts the old proof. The Rust backend can implement the
 same fields; an unrecognized or partial backend is not eligible. Python does
 not advertise exact dialogue/RAG/voice readiness in this development build.
+
+
+### Staged exact-player dialogue (not a readiness capability)
+
+For the isolated single-actor player speech route, the game sends the usual
+"create_task" action with type "answer", sender "Player", canonical template in
+"character", a unique request ID, and the player's line in "data.message".
+The trusted scope at "context.hardcore_actor_memory" contains "session_id",
+"branch_id", "actor_instance_id", "character_id" (template only), and integer
+"epoch" from "hardcore_actor_bind" (starting at 0). "context.dialogue" names
+"speaker_actor_id": "Player" and "responder_actor_id": the exact actor, with a
+single matching participant ("actor_id", "character_id"). No runtime snapshot,
+images, observers, typed/inline action plan, or legacy type retry is accepted for
+this staged path. It does not write into canonical Sandbox character resources.
+
+The server returns the original scope in "body.data.hardcore_actor_memory",
+uses canonical "character" solely as presentation metadata, and exposes only
+"response", "voiceover_path", and the normal response format version in a speech result. Task polling is scoped to the
+original game connection; after the owner epoch changes, any arriving push is at
+most a data-free cancellation, not the older speech, control plan, or audio.
+Unity must also invalidate the response locally during death, before receiving
+the backend reset acknowledgement. This is intentionally not general Hardcore
+dialogue, and does not permit the launcher to report exact dialogue, full RAG,
+or TTS as ready.

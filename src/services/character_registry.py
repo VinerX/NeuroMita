@@ -16,6 +16,9 @@ class ManagedCharacterRegistry(CharacterRegistry):
             return None
         return self._manager.get_character(str(character_id))
 
+    def get_exact_actor(self, scope, sessions):
+        return self._manager.get_exact_actor(scope, sessions)
+
     def register_cartridges(self, definitions) -> None:
         self._manager.register_cartridges(definitions)
 

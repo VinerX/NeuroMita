@@ -567,6 +567,14 @@ class ServerController:
         if not task or not getattr(task, "data", None):
             return
 
+        if "hardcore_actor_memory" in task.data:
+            # No type-global stats, legacy echo cache, or retry writes. The
+            # transport verifies the original connection and actor at enqueue.
+            client_id = str(task.data.get("client_id") or "")
+            if client_id and self.server:
+                self.server.schedule_send_task_update(client_id, task)
+            return
+
         try:
             if self.server:
                 self.server.on_task_status_changed(task)
@@ -807,7 +815,7 @@ class ServerController:
         task = use(TaskService).get_task(uid)
         if not task or not isinstance(task.data, dict):
             return
-        if task.data.get("interim_tool_speech") is not True:
+        if "hardcore_actor_memory" in task.data or task.data.get("interim_tool_speech") is not True:
             return
         client_id = str(task.data.get("client_id") or "")
         if not client_id:
