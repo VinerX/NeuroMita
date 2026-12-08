@@ -132,6 +132,36 @@ class SessionRestoration:
                 self.runtime.state.poison(suspend_reason)
             return result
 
+    def prepare_confirmed_archive(self, branch_id: str, checkpoint_id: str, *, validate_source,
+                                  persist_prepared, suspend_reason: str) -> None:
+        """Park an existing joint archive without capturing a replacement world."""
+        if self.runtime.turn is not None:
+            raise InvalidTimelineOperation("Archive preparation requires no active model turn")
+        with self.runtime.state.exclusive(), ExitStack() as stack:
+            self._admit_transition()
+            if self.journal.pending(self.runtime.workspace_name) is not None:
+                raise StateUnavailable("An unfinished restore must be recovered first")
+            if self.runtime.selection.branch_id != branch_id or self.runtime.state.poisoned:
+                raise TimelineConflict("The menu archive is not the active source")
+            validate_source()
+            timeline = self.runtime.timeline
+            checkpoint = timeline.event(checkpoint_id)
+            if checkpoint.kind is not EventKind.CHECKPOINT:
+                raise InvalidTimelineOperation("The menu archive is not a full checkpoint")
+            if any(event.kind is not EventKind.CHECKPOINT and (
+                    self.allows_forward_event is None or not self.allows_forward_event(timeline, event))
+                    for event in timeline.events(after=checkpoint.sequence)):
+                raise InvalidTimelineOperation("The menu archive precedes later source events")
+            self._paused(stack)
+            expected = JsonDocument(checkpoint.payload.to_dict().get("snapshot"))
+            self._validate(expected)
+            current = self._capture()
+            if current != expected:
+                raise InvalidTimelineOperation("The menu archive differs from current Python state")
+            persist_prepared()
+            self.runtime.state.invalidate()
+            self.runtime.state.poison(suspend_reason)
+
     def resume_branch(self, branch_id: str, checkpoint_id: str) -> JsonDocument:
         if self.runtime.turn is not None:
             raise InvalidTimelineOperation("Branch resume must run outside a model turn")

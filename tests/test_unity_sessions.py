@@ -73,6 +73,118 @@ class UnitySessionTests(unittest.TestCase):
             "version": 1, "scene": "CappieHouse",
         })
 
+    def menu_source(self, operation_id, snapshot=None):
+        branch = self.runtime.timeline.branch
+        if snapshot is None:
+            snapshot = self.store.checkpoints(branch.branch_id)[0]["snapshot"]
+        return dict(snapshot=snapshot, source_kind="confirmed_menu_archive",
+                    source_operation_id=operation_id, expected_source_session_id=branch.session_id)
+
+    def test_confirmed_menu_archive_reuses_ack_without_appending_to_source(self):
+        sandbox = self.runtime.timeline.branch
+        self.cell.value = "Sandbox data on disk"
+        self.prepare("save-from-game")
+        self.finish("save-from-game")
+        archived = self.store.checkpoints(sandbox.branch_id)[0]
+        head = self.runtime.repository.get_branch(sandbox.branch_id).head_sequence
+        request = self.menu_source("save-from-game")
+        first = self.prepare_hardcore("iron-menu", **request)
+        self.assertEqual(first["source"], archived)
+        self.assertEqual(first["state"], "prepared")
+        self.assertEqual(self.runtime.timeline.branch.head_sequence, head)
+        with self.assertRaises(StateUnavailable):
+            self.runtime.capture()
+        self.restart()
+        self.assertEqual(self.prepare_hardcore("iron-menu", **request), first)
+        hardcore = self.finish("iron-menu")
+        self.assertEqual(self.cell.value, "pristine")
+        self.assertEqual(self.runtime.repository.get_branch(sandbox.branch_id).head_sequence, head)
+        self.assertEqual(self.store.checkpoints(sandbox.branch_id), [archived])
+        self.assertEqual(self.runtime.selection.branch_id, hardcore["target_branch_id"])
+
+        # A newly-created run only embeds the descriptor in the ACK; the
+        # validated checkpoint must derive from that same operation.
+        self.prepare("leave-from-menu", "resume", target_branch_id=sandbox.branch_id,
+                     **self.menu_source("iron-menu"))
+        self.finish("leave-from-menu")
+        self.assertEqual(self.cell.value, "Sandbox data on disk")
+
+    def test_confirmed_menu_archive_rejects_stale_unacked_and_wrong_identity(self):
+        self.prepare("first")
+        self.finish("first")
+        old = self.store.checkpoints(self.runtime.selection.branch_id)[0]["snapshot"]
+        self.prepare("second")
+        self.finish("second")
+        with self.assertRaises(TimelineConflict):
+            self.prepare_hardcore("stale", **self.menu_source("first", old))
+        with self.assertRaises(TimelineConflict):
+            self.prepare_hardcore("wrong-ack", **self.menu_source("first"))
+        wrong_run = dict(self.menu_source("second"), expected_source_session_id="another-session")
+        with self.assertRaises(TimelineConflict):
+            self.prepare_hardcore("wrong-run", **wrong_run)
+        with self.assertRaises(InvalidTimelineOperation):
+            self.prepare_hardcore("legacy-import", legacy_save_id="default", **self.menu_source("second"))
+        with self.assertRaises(InvalidTimelineOperation):
+            self.prepare_hardcore("event-injection", runtime_events={"Kind": ["Injected"]}, **self.menu_source("second"))
+
+        self.prepare("yet-unacked")
+        self.call("commit", operation_id="yet-unacked")
+        with self.assertRaises(TimelineConflict):
+            self.prepare_hardcore("unack", **self.menu_source("yet-unacked"))
+        self.call("ack", operation_id="yet-unacked")
+        self.assertEqual(self.prepare_hardcore("after-ack", **self.menu_source("yet-unacked"))["state"], "prepared")
+
+    def test_confirmed_menu_archive_preserves_later_events_and_python_only_changes(self):
+        self.prepare("checkpoint")
+        self.finish("checkpoint")
+        request = self.menu_source("checkpoint")
+        self.cell.value = "unsaved Python participant"
+        with self.assertRaisesRegex(InvalidTimelineOperation, "differs from current Python state"):
+            self.prepare_hardcore("changed-participant", **request)
+        self.assertIsNone(self.store.pending("desktop"))
+        self.assertFalse(self.runtime.state.poisoned)
+        self.assertEqual(self.cell.value, "unsaved Python participant")
+        self.cell.value = "original"
+        self.runtime.timeline.publish(EventKind.SESSION_NOTE, {"content": "later fact"}, key="later-fact")
+        with self.assertRaisesRegex(InvalidTimelineOperation, "precedes later source events"):
+            self.prepare_hardcore("newer-event", **request)
+        self.assertIsNone(self.store.pending("desktop"))
+        self.assertFalse(self.runtime.state.poisoned)
+
+    def test_unopened_sandbox_menu_is_a_marker_preserving_python_source(self):
+        sandbox = self.runtime.timeline.branch
+        self.cell.value = "Existing Python-only Sandbox data"
+        self.runtime.timeline.publish(EventKind.SESSION_NOTE, {"content": "Python-only fact"}, key="before")
+        marker = {"snapshot_id": "unopened", "sha256": sha256(b"unopened sandbox marker").hexdigest(),
+                  "version": 1, "scene": "SceneMenu"}
+        with self.assertRaises(InvalidTimelineOperation):
+            self.prepare("untyped-menu", snapshot=marker)
+        with self.assertRaises(TimelineConflict):
+            self.prepare_hardcore("unknown-session", snapshot=marker, source_kind="unopened_sandbox")
+        self.prepare_hardcore("from-unopened", snapshot=marker, source_kind="unopened_sandbox",
+                              expected_source_session_id=sandbox.session_id)
+        self.assertEqual(self.store.checkpoints(sandbox.branch_id)[0]["snapshot"], marker)
+        self.assertIsNone(self.store.legacy_save_id_for_branch(sandbox.branch_id))
+        self.finish("from-unopened")
+        self.assertEqual(self.cell.value, "pristine")
+        to_menu = self.prepare("back-from-hc", "resume", target_branch_id=sandbox.branch_id,
+                               **self.menu_source("from-unopened"))
+        self.assertEqual(to_menu["target"]["snapshot"]["scene"], "SceneMenu")
+        self.finish("back-from-hc")
+        self.assertEqual(self.cell.value, "Existing Python-only Sandbox data")
+        self.assertEqual(self.runtime.selection.branch_id, sandbox.branch_id)
+        self.assertTrue(any(event.kind is EventKind.SESSION_NOTE for event in self.runtime.timeline.events()))
+
+    def test_unopened_marker_cannot_replace_any_legacy_binding_or_joint_artifact(self):
+        branch = self.runtime.selection.branch_id
+        marker = {"snapshot_id": "unopened", "sha256": "a" * 64, "version": 1, "scene": "SceneMenu"}
+        with self.assertRaises(InvalidTimelineOperation):
+            self.prepare_hardcore("wrong-scene", snapshot=dict(marker, scene="KindHouse"), source_kind="unopened_sandbox")
+        self.store.bind_legacy("non-default-legacy", branch)
+        with self.assertRaises(TimelineConflict):
+            self.prepare_hardcore("legacy-already-bound", snapshot=marker, source_kind="unopened_sandbox")
+        self.assertIsNone(self.store.pending("desktop"))
+
     def test_ironman_initializes_from_pristine_state_and_preserves_sandbox_across_roundtrip(self):
         sandbox = self.runtime.selection.branch_id
         self.cell.value = "private sandbox only"

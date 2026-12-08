@@ -172,3 +172,25 @@ Unity must also invalidate the response locally during death, before receiving
 the backend reset acknowledgement. This is intentionally not general Hardcore
 dialogue, and does not permit the launcher to report exact dialogue, full RAG,
 or TTS as ready.
+
+### Switching from SceneMenu
+
+- For `prepare` with `kind: hardcore_new` or `resume`, an active saved
+  mode may submit `source_kind: confirmed_menu_archive`,
+  `expected_source_session_id`, `source_operation_id`, and the existing
+  `snapshot` descriptor. The source operation must be acknowledged and
+  identify the exact latest checkpoint for this run, branch and descriptor.
+  A completed run continues using its separate terminal-archive policy.
+- Preparation verifies under the restoration barrier that no later semantic
+  events (apart from the existing verified exact actor reset overlay) or
+  differing live Python participant state would be lost. It parks the source
+  in the existing journal without creating another joint checkpoint, or
+  reapplying the source on cancel. If validation fails, save from the current
+  gameplay world rather than inventing a menu checkpoint.
+- On the first `hardcore_new` from an unopened Unity Sandbox, the client can
+  send `source_kind: unopened_sandbox` and a dedicated `snapshot` marker with
+  `scene: SceneMenu`. The current Python Sandbox must have no joint archive
+  or legacy binding. Python preserves its own existing state and events in
+  a normal checkpoint; the marker is not a gameplay world or legacy import,
+  and restoring it returns Unity to its unopened Sandbox menu.
+- Neither menu source accepts a legacy save binding or buffered runtime events.

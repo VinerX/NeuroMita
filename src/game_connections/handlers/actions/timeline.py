@@ -12,9 +12,10 @@ class TimelineAction:
     async def handle(self, request, ctx):
         response = {"type": "timeline_result", "req_id": request.get("req_id"), "protocol_version": 1}
         try:
-            if request.get("command") in {"hardcore_actor_bind", "hardcore_actor_death"} and (
-                    ctx.client_role != "game" or not ctx.server.owns_player_input(ctx.client_id)):
-                raise InvalidTimelineOperation("Only the current game input owner can bind or reset an Ironman actor")
+            exact_game_operation = (request.get("command") in {"hardcore_actor_bind", "hardcore_actor_death"} or
+                                    request.get("command") == "prepare" and request.get("source_kind") is not None)
+            if exact_game_operation and (ctx.client_role != "game" or not ctx.server.owns_player_input(ctx.client_id)):
+                raise InvalidTimelineOperation("Only the current game input owner can perform this exact operation")
             response["body"] = await asyncio.to_thread(use(UnitySessions).handle, request)
             response["ok"] = True
         except Exception as exc:

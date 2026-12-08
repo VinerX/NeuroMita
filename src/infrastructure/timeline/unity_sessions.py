@@ -233,6 +233,12 @@ class SQLiteUnitySessions:
             conn.execute("INSERT OR IGNORE INTO timeline_unity_legacy VALUES (?, ?)", (save_id, branch_id))
             conn.commit()
 
+    def legacy_save_id_for_branch(self, branch_id):
+        with closing(self._factory()) as conn:
+            row = conn.execute("SELECT save_id FROM timeline_unity_legacy WHERE branch_id=?",
+                               (branch_id,)).fetchone()
+            return row[0] if row else None
+
     def legacy_branch(self, save_id):
         with closing(self._factory()) as conn:
             row = conn.execute("SELECT branch_id FROM timeline_unity_legacy WHERE save_id=?", (save_id,)).fetchone()

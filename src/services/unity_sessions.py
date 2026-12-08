@@ -53,7 +53,7 @@ class UnitySessions:
         self._control_owner = ContextVar("unity_session_control", default=None)
         self.restoration.transition_guard = self._admit_restoration
         self.restoration.branch_policy_guard = self._admit_branch_policy
-        self.restoration.allow_origin_checkpoint = lambda branch: not self._ended_session(branch.session_id)
+        self.restoration.allow_origin_checkpoint = self._allows_origin_checkpoint
         self.restoration.allows_forward_event = self._is_exact_actor_reset_overlay
         if store.pending(self.runtime.workspace_name):
             self.runtime.state.poison("Unity session transition requires reconciliation")
@@ -102,6 +102,13 @@ class UnitySessions:
                     and event.observers == {identity.owner_id}):
                 return True
         return False
+
+    def _allows_origin_checkpoint(self, branch):
+        pending = self.store.pending(self.runtime.workspace_name)
+        menu_source = pending and pending.get("source_kind") == "confirmed_menu_archive" and (
+            pending.get("source_branch_id") == branch.branch_id
+        )
+        return not menu_source and not self._ended_session(branch.session_id)
 
     def _ended_session(self, session_id):
         return bool((self.store.hardcore_policy(session_id) or {}).get("ended_event_id"))
@@ -403,6 +410,28 @@ class UnitySessions:
             if kind not in {"checkpoint", "fork", "resume", "new_session", "hardcore_new"}:
                 raise InvalidTimelineOperation("Unsupported transition kind")
             snapshot = self._snapshot(request.get("snapshot"))
+            source_kind = request.get("source_kind")
+            if source_kind is None and snapshot["scene"] == "SceneMenu":
+                raise InvalidTimelineOperation("SceneMenu is not a playable source checkpoint")
+            if source_kind is not None and source_kind not in ("confirmed_menu_archive", "unopened_sandbox"):
+                raise InvalidTimelineOperation("Unknown Unity transition source kind")
+            if source_kind is not None and (request.get("legacy_save_id") is not None or
+                                            request.get("runtime_events", {}) != {}):
+                raise InvalidTimelineOperation("Menu sources cannot import legacy state or ingest runtime events")
+            if source_kind == "confirmed_menu_archive":
+                if kind not in {"hardcore_new", "resume"} or source_ended:
+                    raise InvalidTimelineOperation("Only an active menu archive can switch an open run")
+                if request.get("expected_source_session_id") != source.session_id:
+                    raise TimelineConflict("The menu archive belongs to another source session")
+            if source_kind == "unopened_sandbox":
+                if (kind != "hardcore_new" or snapshot["scene"] != "SceneMenu" or source_ended or
+                        source.parent_branch_id is not None or self.store.hardcore_policy(source.session_id)):
+                    raise InvalidTimelineOperation("Only an unopened Sandbox menu can use this marker")
+                if request.get("source_operation_id") is not None or self.store.checkpoints(source.branch_id) or (
+                        self.store.legacy_save_id_for_branch(source.branch_id) is not None):
+                    raise TimelineConflict("The Sandbox already has a joint or legacy source")
+                if request.get("expected_source_session_id") != source.session_id:
+                    raise TimelineConflict("The unopened menu belongs to another source session")
             if source_ended and not (kind == "hardcore_new" or
                 kind == "resume" and request.get("target_branch_id") and request["target_branch_id"] != source.branch_id):
                 raise InvalidTimelineOperation("The ended Ironman run cannot be played again")
@@ -415,6 +444,8 @@ class UnitySessions:
                 if request.get("target_branch_id") or request.get("checkpoint_id"):
                     raise InvalidTimelineOperation("New Ironman runs cannot use existing checkpoints")
                 initial_world = self._snapshot(request.get("initial_world"))
+                if initial_world["scene"] == "SceneMenu":
+                    raise InvalidTimelineOperation("A Hardcore run must start in a playable scene")
                 if initial_world["snapshot_id"] == snapshot["snapshot_id"] or initial_world["sha256"] == snapshot["sha256"]:
                     raise InvalidTimelineOperation("A separate pristine Unity snapshot is required")
                 initial_python = self.restoration.pristine_snapshot().to_dict()
@@ -473,6 +504,8 @@ class UnitySessions:
             if kind == "hardcore_new":
                 operation["target"] = {"snapshot": initial_world}
                 operation["initial_python"] = initial_python
+            if source_kind == "confirmed_menu_archive":
+                return self._prepare_menu_archive(operation, request, source)
             self.store.put_operation(operation)
         source = operation.get("terminal_archive")
         if source is not None:
@@ -501,6 +534,46 @@ class UnitySessions:
             branch = self.runtime.repository.get_branch(source["branch_id"])
             if legacy == "default" and branch.session_id not in self.store.names():
                 self.store.rename(branch.session_id, "Песочница")
+        return operation
+
+    def _prepare_menu_archive(self, operation, request, source_branch):
+        previous_id = self._identity(request.get("source_operation_id"))
+        snapshot = operation["source_snapshot"]
+        latest = self.store.checkpoints(source_branch.branch_id)
+        if not latest or latest[0]["snapshot"] != snapshot:
+            raise TimelineConflict("The menu source must be the latest joint archive")
+        confirmed = latest[0]
+
+        def validate_source():
+            latest = self.store.checkpoints(source_branch.branch_id)
+            acknowledged = self.store.operation(previous_id)
+            if (not latest or latest[0] != confirmed or not acknowledged or
+                    acknowledged.get("state") != "complete" or
+                    acknowledged.get("workspace") != self.runtime.workspace_name or
+                    acknowledged.get("target_branch_id") != source_branch.branch_id or
+                    acknowledged.get("target_session_id") != source_branch.session_id or
+                    (acknowledged.get("target") or {}).get("snapshot") != snapshot):
+                raise TimelineConflict("The menu archive has no matching acknowledgment")
+            # A creating/forking operation originally records the incoming
+            # descriptor (possibly its parent's checkpoint). Its own branch's
+            # checkpoint is written by _apply_python under a stable key.
+            if acknowledged.get("kind") in {"hardcore_new", "new_session", "fork"}:
+                checkpoint_id = self.runtime.timeline.event_id(f"session-save:unity-target:{previous_id}")
+            else:
+                checkpoint_id = (acknowledged.get("target") or {}).get("checkpoint_id")
+            if checkpoint_id != confirmed["checkpoint_id"]:
+                raise TimelineConflict("The acknowledgment identifies another checkpoint")
+
+        def persist_prepared():
+            operation["source"] = confirmed
+            operation["source_kind"] = "confirmed_menu_archive"
+            operation["state"] = "prepared"
+            self.store.put_operation(operation)
+
+        self.restoration.prepare_confirmed_archive(
+            source_branch.branch_id, confirmed["checkpoint_id"], validate_source=validate_source,
+            persist_prepared=persist_prepared, suspend_reason="Unity menu operation awaits confirmation",
+        )
         return operation
 
     def _terminal_archive(self, branch_id, snapshot):
@@ -588,7 +661,9 @@ class UnitySessions:
             with self.runtime.state.exclusive():
                 self._ingest_events(operation)
         source = self.runtime.repository.get_branch(operation["source_branch_id"])
-        if "source" in operation and not operation.get("reconnect") and not self._ended_session(source.session_id):
+        if ("source" in operation and not operation.get("reconnect")
+                and operation.get("source_kind") != "confirmed_menu_archive"
+                and not self._ended_session(source.session_id)):
             self.restoration.resume_branch(operation["source_branch_id"], operation["source"]["checkpoint_id"])
         if operation["kind"] == "hardcore_new":
             # A failed application may already have registered its identity. Never
