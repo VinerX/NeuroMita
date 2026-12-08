@@ -56,7 +56,7 @@ class UnitySessions:
         self.restoration.transition_guard = self._admit_restoration
         self.restoration.branch_policy_guard = self._admit_branch_policy
         self.restoration.allow_origin_checkpoint = self._allows_origin_checkpoint
-        self.restoration.allows_forward_event = self._is_exact_actor_reset_overlay
+        self.restoration.allows_forward_event = self._is_exact_actor_overlay
         if store.pending(self.runtime.workspace_name):
             self.runtime.state.poison("Unity session transition requires reconciliation")
         elif self._ended_session(self.runtime.timeline.branch.session_id):
@@ -89,6 +89,29 @@ class UnitySessions:
             raise InvalidTimelineOperation("Unsupported Unity snapshot descriptor")
         UnitySessions._identity(value["snapshot_id"])
         return dict(value)
+
+    def _is_exact_actor_overlay(self, timeline, event):
+        if event.kind is EventKind.CONTEXT_RESET:
+            return self._is_exact_actor_reset_overlay(timeline, event)
+        if event.kind not in (EventKind.PLAYER_MESSAGE, EventKind.CHARACTER_MESSAGE,
+                              EventKind.CHARACTER_OBSERVATION) or len(event.observers) != 1:
+            return False
+        session = timeline.branch.session_id
+        if not self.store.hardcore_policy(session):
+            return False
+        recipient, = event.observers
+        owner = re.fullmatch(r"hc_actor_[0-9a-f]{64}_(0|[1-9][0-9]{0,9})", recipient)
+        if owner is None:
+            return False
+        actor_id = "Player" if event.kind is EventKind.PLAYER_MESSAGE else recipient
+        if event.actor_id != actor_id:
+            return False
+        epoch = int(owner.group(1))
+        # Actor-owned conversation lives outside the regular checkpoint participants.
+        # Keep these events on the branch while restoring the last joint world.
+        return any(epoch <= current and
+                   HardcoreActorMemory(session, timeline.branch_id, actor, "", epoch).owner_id == recipient
+                   for actor, current in self.store.actor_memory_bindings(session))
 
     def _is_exact_actor_reset_overlay(self, timeline, event):
         # The Unity save carries this death independently of a joint world
@@ -343,7 +366,7 @@ class UnitySessions:
         self._admit_branch_policy(kind, source=branch, target=branch, checkpoint_id=target["checkpoint_id"])
         timeline = self.runtime.timeline
         if kind == "resume" and any(event.kind is not EventKind.CHECKPOINT
-                and not self._is_exact_actor_reset_overlay(timeline, event)
+                and not self._is_exact_actor_overlay(timeline, event)
                 for event in timeline.events(after=target["sequence"])):
             raise InvalidTimelineOperation("The last saved world precedes later events; fork it to retain that future")
         target_branch = branch.branch_id if kind == "resume" else uuid5(NAMESPACE_URL, "unity-branch:" + operation_id).hex
@@ -371,11 +394,8 @@ class UnitySessions:
         if not self.direct_text_preview:
             return
         readiness = self.hardcore_readiness()
-        provider = readiness["provider"]
-        if (readiness["critical_pending"] or readiness["memory_state"] != "ready" or
-                not isinstance(provider, dict) or provider.get("state") != "ready" or
-                provider.get("evidence") != "configured_turn" or not provider.get("revision")):
-            raise StateUnavailable("Hardcore text preview needs healthy exact memory and a verified configured turn")
+        if readiness["critical_pending"] or readiness["memory_state"] != "ready":
+            raise StateUnavailable("Hardcore text preview needs healthy exact memory")
 
     def hardcore_readiness(self):
         branch = self.runtime.repository.get_branch(self.runtime.selection.branch_id)
@@ -387,6 +407,7 @@ class UnitySessions:
                 # A scoped player speech slice does not establish full, game-verified capabilities.
                 "exact_dialogue": False, "exact_rag": False, "exact_tts": False,
                 "exact_single_owner_text_preview": self.direct_text_preview,
+                "exact_player_gameplay": self.direct_text_preview,
             },
             "active_session_id": branch.session_id,
             "active_branch_id": branch.branch_id,

@@ -109,6 +109,11 @@ class SQLiteUnitySessions:
         with closing(self._factory()) as conn:
             return self._actor_memory(conn, session_id, actor_id)
 
+    def actor_memory_bindings(self, session_id):
+        with closing(self._factory()) as conn:
+            return conn.execute("SELECT actor_id, epoch FROM timeline_unity_actor_memory WHERE session_id=?",
+                                (session_id,)).fetchall()
+
     def bind_actor_memory(self, session_id, actor_id, template_id):
         with closing(self._factory()) as conn:
             conn.execute("BEGIN IMMEDIATE")

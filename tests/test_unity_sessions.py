@@ -476,24 +476,45 @@ class UnitySessionTests(unittest.TestCase):
             self.call("reconnect", operation_id="unproven", expected_branch_id=branch,
                       kind="resume", snapshot=snapshot)
 
-    def test_direct_preview_only_reports_exact_text_and_still_requires_real_provider_evidence(self):
+    def test_reconnect_keeps_later_exact_dialogue_and_rejects_an_unbound_recipient(self):
+        self.prepare_hardcore("iron-start")
+        run = self.finish("iron-start")
+        session, branch = run["target_session_id"], run["target_branch_id"]
+        snapshot = self.store.checkpoints(branch)[0]["snapshot"]
+        actor = self.service.bind_actor_memory(session, branch, "exact_a", "Kind")
+        message = self.runtime.timeline.publish(EventKind.CHARACTER_MESSAGE, {"content": "Persisted reply"},
+                                                actor_id=actor.owner_id, observers=(actor.owner_id,), key="exact-reply")
+        self.restart()
+        self.call("reconnect", operation_id="resume-exact-dialogue", expected_branch_id=branch,
+                  kind="resume", snapshot=snapshot)
+        self.finish("resume-exact-dialogue")
+        self.assertEqual(self.runtime.timeline.event(message.event_id), message)
+        self.service.assert_actor_memory(actor)
+
+        other = "hc_actor_" + "a" * 64 + "_0"
+        self.runtime.timeline.publish(EventKind.CHARACTER_MESSAGE, {"content": "Wrong actor"},
+                                      actor_id=other, observers=(other,), key="unknown-owner")
+        with self.assertRaises(InvalidTimelineOperation):
+            self.call("reconnect", operation_id="unproven-actor", expected_branch_id=branch,
+                      kind="resume", snapshot=snapshot)
+
+    def test_direct_preview_only_reports_exact_text_and_admits_without_provider_evidence(self):
         normal = self.call("hardcore_readiness")
         self.assertIs(normal["capabilities"]["exact_single_owner_text_preview"], False)
         self.assertEqual(normal["memory_state"], "unknown")
         self.service.direct_text_preview = True
         preview = self.call("hardcore_readiness")
         self.assertIs(preview["capabilities"]["exact_single_owner_text_preview"], True)
+        self.assertIs(preview["capabilities"]["exact_player_gameplay"], True)
         for capability in ("exact_dialogue", "exact_rag", "exact_tts"):
             self.assertIs(preview["capabilities"][capability], False)
         self.assertEqual(preview["memory_state"], "ready")
-        with self.assertRaises(StateUnavailable):
-            self.prepare_hardcore("without-provider-proof")
-        self.service.provider_health = lambda: {"state": "ready", "evidence": "configured_turn", "revision": "local"}
-        self.prepare_hardcore("with-provider-proof")
+        self.assertEqual(preview["provider"]["state"], "unknown")
+        self.prepare_hardcore("without-provider-proof")
         pending = self.call("hardcore_readiness")
         self.assertEqual(pending["memory_state"], "unknown")
         self.assertTrue(pending["critical_pending"])
-        run = self.finish("with-provider-proof")
+        run = self.finish("without-provider-proof")
         now = self.call("hardcore_readiness")
         self.assertEqual(now["active_session_id"], run["target_session_id"])
         self.assertEqual(now["memory_state"], "ready")

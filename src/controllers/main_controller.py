@@ -323,7 +323,7 @@ class MainController:
         services().register(UnitySessions, UnitySessions(restoration,
             SQLiteUnitySessions(DatabaseManager().get_connection),
             provider_health=self.model_controller.model.request_runner.provider_health,
-            direct_text_preview=os.environ.get("NEUROMITA_IRONMAN_DIRECT_PREVIEW") == "1"), replace=True)
+            direct_text_preview=True), replace=True)
         logger.notify("ModelController успешно инициализирован.")
 
         self.chat_controller = self._build_component(
