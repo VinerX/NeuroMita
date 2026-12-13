@@ -30,6 +30,7 @@ Choose the service that fits you and create only that provider preset:
 - **OpenRouter** — one key and a large model catalogue. For paid models, add funds in the [OpenRouter dashboard](https://openrouter.ai/credits). The service officially accepts bank cards, Alipay, and USDC; if direct payment is unavailable, some users use a third-party payment service. Check the intermediary's reputation, fee, and refund policy first: NeuroMita does not guarantee any particular intermediary.
 - **ProxyAPI** — a paid Russian API preset in NeuroMita. The old project documentation mentioned the one-time 25% promo code `NeuroMita26`; before paying, check in the [ProxyAPI dashboard](https://console.proxyapi.ru/) whether the offer is still valid.
 - **KodikRouter** — a Russian OpenAI-compatible gateway with rouble payments and one API key. The app includes a **KodikRouter** template; check current [models](https://kodikrouter.ru/models) and [prices](https://kodikrouter.ru/pricing) on the service website.
+- **airub** — an OpenAI-compatible API gateway available from Russia, with rouble payments and one API key for GPT, Claude, Gemini, Grok and other models. The app includes an **airub** template; see the [model list](https://airub.ru/models) and [documentation](https://airub.ru/docs) on the service website.
 
 ## Google AI Studio
 
@@ -84,7 +85,7 @@ If the connection fails, check that the server is running, the port matches, and
 
 ## Other application templates
 
-The current interface also includes presets for Ai.iO, ProxyAPI, Groq, Together AI, Chutes, KodikRouter, and Ollama, as well as a generic OpenAI-compatible template. They are intended for users who already know their endpoint and model.
+The current interface also includes presets for Ai.iO, ProxyAPI, Groq, Together AI, Chutes, KodikRouter, airub, and Ollama, as well as a generic OpenAI-compatible template. They are intended for users who already know their endpoint and model.
 
 For any such provider, use the key and URL from its official documentation. If the service returns HTTP 401, 403, or 429, see [troubleshooting](TROUBLESHOOTING_EN.md#the-cloud-model-does-not-respond).
 

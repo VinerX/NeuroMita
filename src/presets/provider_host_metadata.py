@@ -6,6 +6,7 @@ from urllib.parse import urlparse
 _RUB_HOST_SUFFIXES = (
     "proxyapi.ru",
     "kodikrouter.ru",
+    "airub.ru",
 )
 
 
