@@ -9,7 +9,7 @@ def template_provider(name: str, protocol_id: str = "") -> str:
         "Mistral AI": "mistral", "OpenRouter": "openrouter",
         "Google AI Studio": "google", "Ai.iO": "aiio",
         "ProxyAPI": "proxyapi", "Groq": "groq", "Together AI": "together",
-        "Chutes": "chutes", "KodikRouter": "kodikrouter",
+        "Chutes": "chutes", "KodikRouter": "kodikrouter", "airub": "airub",
         "LM Studio": "lmstudio", "Ollama": "ollama",
         "OpenAI Responses (API key)": "openai",
         "ChatGPT Plan (Codex)": "openai",
@@ -34,7 +34,7 @@ def provider_icon(provider: str):
         "google": "google", "gemini": "google", "openai": "openai",
         "mistral": "mistral-color", "openrouter": "openrouter", "groq": "groq",
         "together": "together-color", "chutes": "chutes", "aiio": "aiio",
-        "proxyapi": "proxyapi", "kodikrouter": "kodikrouter",
+        "proxyapi": "proxyapi", "kodikrouter": "kodikrouter", "airub": "airub",
         "lmstudio": "lmstudio", "ollama": "ollama",
     }
     name = svg_names.get(str(provider).lower())
